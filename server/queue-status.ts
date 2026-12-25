@@ -1,8 +1,14 @@
 import type { AcpStreamMessage, AcpTransformer } from "@getpaseo/plugin/server/acp";
+import type { ProviderEvent, ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
 import { queueStatusKind, queueStatusPluginId, queueStatusSchema } from "../shared/queue-status.js";
 
 export const QUEUE_STATUS_VENDOR_METHOD = "paseo/trae-queue-status";
+
+export function queueStatusNativeTurnId(item: ProviderTimelineItem): string | undefined {
+  if (item.type !== "plugin" || item.kind !== queueStatusKind) return undefined;
+  return (item.data as z.output<typeof queueStatusSchema>).nativeTurnId;
+}
 
 const jsonObjectSchema = z.record(z.string(), z.unknown());
 
@@ -53,12 +59,93 @@ export function toQueueStatusVendorNotification(
 }
 
 interface ActiveQueueItem {
-  id: string;
+  item: Extract<ProviderTimelineItem, { type: "plugin" }>;
   signature: string;
 }
 
+interface QueueTurn {
+  id: string;
+  activeItem?: ActiveQueueItem;
+}
+
+// Consume projected turns in the provider's event lane, after native ownership
+// and wire ordering have been resolved. Raw ACP snapshots never own card IDs.
+export class TraeQueueStatus {
+  private readonly turns = new Map<string, QueueTurn>();
+  private sequence = 0;
+
+  accept(event: ProviderEvent): ProviderEvent[] {
+    if (event.type === "session.turn") {
+      if (event.state === "started") {
+        this.turns.set(event.sessionId, { id: event.turnId });
+        return [event];
+      }
+      if (this.turns.get(event.sessionId)?.id !== event.turnId) return [event];
+      return [...this.finish(event.sessionId, event.state), event];
+    }
+    if (event.type === "session.closed" || event.type === "session.runtime_failed")
+      return [
+        ...this.finish(event.sessionId, event.type === "session.closed" ? "closed" : "failed"),
+        event,
+      ];
+    if (
+      event.type !== "timeline.item" ||
+      event.item.type !== "plugin" ||
+      event.item.kind !== queueStatusKind
+    )
+      return [event];
+
+    const turn = this.turns.get(event.sessionId);
+    if (!turn) return [];
+    const data = event.item.data as z.output<typeof queueStatusSchema>;
+    const signature = JSON.stringify(data);
+    let activeItem = turn.activeItem;
+    if (!activeItem) {
+      if (!data.active) return [];
+      activeItem = {
+        item: {
+          ...event.item,
+          id: `${queueStatusKind}:${event.sessionId}:${turn.id}:${++this.sequence}`,
+        },
+        signature: "",
+      };
+      turn.activeItem = activeItem;
+    }
+    if (activeItem.signature === signature) return [];
+    activeItem.signature = signature;
+    activeItem.item = { ...event.item, id: activeItem.item.id };
+    if (!data.active) turn.activeItem = undefined;
+    return [{ ...event, item: activeItem.item }];
+  }
+
+  clear(): void {
+    this.turns.clear();
+  }
+
+  private finish(sessionId: string, state: string): ProviderEvent[] {
+    const item = this.turns.get(sessionId)?.activeItem?.item;
+    this.turns.delete(sessionId);
+    if (!item) return [];
+    return [
+      {
+        type: "timeline.item",
+        sessionId,
+        item: {
+          ...item,
+          data: {
+            ...(item.data as z.output<typeof queueStatusSchema>),
+            message: formatQueueState(state),
+            state,
+            position: null,
+            active: false,
+          },
+        },
+      },
+    ];
+  }
+}
+
 export function createQueueStatusTransformer(): AcpTransformer {
-  const activeItems = new Map<string, ActiveQueueItem>();
   let sequence = 0;
   return {
     notification(notification, context) {
@@ -68,37 +155,20 @@ export function createQueueStatusTransformer(): AcpTransformer {
       if (!parsed.success) return null;
 
       const data = queueStatusData(parsed.data.queueStatus);
-      const signature = JSON.stringify(data);
-      let activeItem = activeItems.get(context.sessionId);
-      if (!activeItem) {
-        sequence += 1;
-        activeItem = {
-          id: `${queueStatusKind}:${context.sessionId}:${sequence}`,
-          signature: "",
-        };
-        activeItems.set(context.sessionId, activeItem);
-      }
-      if (activeItem.signature === signature) return null;
-      activeItem.signature = signature;
-
-      const update = {
+      return {
         type: "timeline" as const,
         item: {
           type: "plugin" as const,
-          id: activeItem.id,
+          id: `${queueStatusKind}:snapshot:${context.sessionId}:${++sequence}`,
           pluginId: queueStatusPluginId,
           kind: queueStatusKind,
           version: 1,
           data,
         },
       };
-      if (!data.active) activeItems.delete(context.sessionId);
-      return update;
     },
   };
 }
-
-export const queueStatusTransformer = createQueueStatusTransformer();
 
 function isProbeSession(sessionId: string): boolean {
   return sessionId === "capability-probe" || sessionId === "catalog" || sessionId === "sessions";
@@ -118,11 +188,13 @@ export function formatQueueStatus(queueStatus: Record<string, unknown>): string 
 
 function queueStatusData(queueStatus: Record<string, unknown>) {
   const state = readString(queueStatus, "state") ?? readString(queueStatus, "status");
+  const nativeTurnId = readString(queueStatus, "turn_id");
   return queueStatusSchema.parse({
     message: formatQueueStatus(queueStatus),
     state,
     position: readNumber(queueStatus, "position") ?? readNumber(queueStatus, "queuePosition"),
     active: !isTerminalQueueState(state),
+    ...(nativeTurnId ? { nativeTurnId } : {}),
   });
 }
 
@@ -139,6 +211,10 @@ function isTerminalQueueState(state: string | null): boolean {
     "finished",
     "queue_end",
     "ended",
+    "canceled",
+    "cancelled",
+    "failed",
+    "closed",
   ].includes(normalizeQueueState(state));
 }
 
@@ -164,6 +240,13 @@ function formatQueueState(state: string | null): string {
     case "queue_end":
     case "ended":
       return "模型排队结束";
+    case "canceled":
+    case "cancelled":
+      return "模型排队已停止";
+    case "failed":
+      return "模型排队结束 · 请求失败";
+    case "closed":
+      return "模型排队结束 · 会话已关闭";
     default:
       return `模型队列状态：${state}`;
   }

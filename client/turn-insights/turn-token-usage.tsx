@@ -2,10 +2,11 @@ import type { PluginIcon, PluginTimelineItemProps } from "@getpaseo/plugin/clien
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Pressable, Text, View, useWindowDimensions } from "react-native";
-import type { TurnUsageData } from "../shared/turn-usage.js";
-import { formatTokenCost, formatTokens } from "./model-usage.js";
-import { createWebOverlay } from "./web.js";
-import { useTurnCost, type TurnCostTarget } from "./turn-cost.js";
+import type { TurnUsageData } from "../../shared/turn-usage.js";
+import { formatTokenCost, formatTokens } from "../model-usage.js";
+import { createWebOverlay, hasWebKeyboardFocus } from "../web.js";
+import { claimUsagePopover } from "../usage-popover.js";
+import { useTurnUsageDetails, type TurnCostTarget } from "./turn-cost.js";
 
 type HostProps = Pick<PluginTimelineItemProps<TurnUsageData>, "theme" | "layout">;
 interface UsageProps extends HostProps {
@@ -108,6 +109,7 @@ export function TurnTokenUsage({
   const overlay = useRef<ReturnType<typeof createWebOverlay>>(null);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const desired = useRef(false);
+  const measurement = useRef(0);
   const hovered = useRef(false);
   const focused = useRef(false);
   const [anchor, setAnchor] = useState<Anchor | null>(null);
@@ -121,21 +123,33 @@ export function TurnTokenUsage({
   }, []);
   const close = useCallback(() => {
     desired.current = false;
+    measurement.current++;
+    hovered.current = false;
+    focused.current = false;
     cancelClose();
     setAnchor(null);
   }, [cancelClose]);
   const scheduleClose = useCallback(() => {
     if (hovered.current || focused.current) return;
     desired.current = false;
+    measurement.current++;
     cancelClose();
     timer.current = setTimeout(close, 150);
   }, [cancelClose, close]);
   const show = () => {
     if (layout.platform !== "web") return;
     desired.current = true;
+    const current = ++measurement.current;
     cancelClose();
     trigger.current?.measureInWindow((x, y, width, height) => {
-      if (desired.current) setAnchor({ x, y, width, height });
+      if (
+        desired.current &&
+        current === measurement.current &&
+        [x, y, width, height].every(Number.isFinite) &&
+        width > 0 &&
+        height > 0
+      )
+        setAnchor({ x, y, width, height });
     });
   };
   const enterCard = useCallback(() => {
@@ -148,16 +162,22 @@ export function TurnTokenUsage({
     scheduleClose();
   }, [scheduleClose]);
   const visible = anchor !== null;
-  const detailsData = useTurnCost(data, target, visible || sheetOpen);
+  const detailsData = useTurnUsageDetails(data, target, visible || sheetOpen);
   useEffect(() => {
     if (!visible) return;
+    const release = claimUsagePopover(close);
     const portal = createWebOverlay(close);
     overlay.current = portal;
     return () => {
       overlay.current = null;
       portal?.dispose();
+      release();
     };
   }, [visible, close]);
+  useEffect(() => {
+    if (!sheetOpen) return;
+    return claimUsagePopover(() => setSheetOpen(false));
+  }, [sheetOpen]);
   useEffect(() => {
     if (!anchor) return;
     const width = Math.min(320, Math.max(0, viewport.width - 16));
@@ -233,14 +253,19 @@ export function TurnTokenUsage({
   useEffect(
     () => () => {
       desired.current = false;
+      measurement.current++;
       cancelClose();
     },
     [cancelClose],
   );
 
-  const total = totalTokens(data);
+  const total = totalTokens(detailsData);
   const label =
-    total !== null ? formatTokens(total) : data.state === "pending" ? "用量统计中…" : "用量未提供";
+    total !== null
+      ? formatTokens(total)
+      : detailsData.state === "pending"
+        ? "用量统计中…"
+        : "用量未提供";
   const suffix =
     data.outcome === "canceled" ? " · 已停止" : data.outcome === "failed" ? " · 失败" : "";
   return (
@@ -257,9 +282,9 @@ export function TurnTokenUsage({
           show();
         }}
         onHoverOut={leaveCard}
-        onFocus={() => {
-          focused.current = true;
-          show();
+        onFocus={(event) => {
+          focused.current = hasWebKeyboardFocus(event.currentTarget);
+          if (focused.current) show();
         }}
         onBlur={() => {
           focused.current = false;

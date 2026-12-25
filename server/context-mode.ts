@@ -1,6 +1,7 @@
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import type { ProviderModel } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
+import type { ModelBackendVariants } from "./model-load-refresh.js";
 import { modelStatusLabel } from "./model-status.js";
 import { hasNativeContext } from "./native-context.js";
 
@@ -49,18 +50,36 @@ type ContextMode = "standard" | "max";
 
 interface ModelSelection {
   nativeId: string;
+  wireId: string;
   model: string;
   context: ContextMode;
   thinking: string | null;
+  bareBackendVariant?: boolean;
+}
+
+export interface ModelCatalogSnapshot {
+  readonly modelOption: Select;
+  readonly thinkingOption: Select | null;
+  readonly modelAliases: ReadonlyMap<string, string>;
+  readonly selections: readonly ModelSelection[];
 }
 
 interface SessionState {
   options: Config[];
   modelOption: Select;
   thinkingOption: Select | null;
+  modelAliases: ReadonlyMap<string, string>;
   selections: ModelSelection[];
   selected: ModelSelection;
   changing: boolean;
+  syncedCatalog?: ModelCatalogSnapshot;
+}
+
+interface NativeSessionState {
+  modelOptionId: string | null;
+  modelAliases: Map<string, string>;
+  reverseAliases: Map<string, string>;
+  syncedCatalog?: ModelCatalogSnapshot;
 }
 
 interface PendingRequest {
@@ -75,12 +94,22 @@ type Outgoing = { message: AcpStreamMessage } | { response: AcpStreamMessage };
 // context and effort, so model/effort changes must use the same legacy setter.
 export class TraeContextModeBridge {
   private readonly sessions = new Map<string, SessionState>();
+  private readonly nativeSessions = new Map<string, NativeSessionState>();
   private readonly pending = new Map<RequestId, PendingRequest>();
   private catalogState: SessionState | null = null;
-  constructor(private initializing = false) {}
+  private latestSnapshot: ModelCatalogSnapshot | undefined;
+  constructor(
+    private initializing = false,
+    private readonly modelVariants?: (modelId: string) => ModelBackendVariants | undefined,
+    private readonly sharedCatalog?: () => ModelCatalogSnapshot | undefined,
+  ) {}
 
   markSessionBound(): void {
     this.initializing = false;
+  }
+
+  catalogSnapshot(): ModelCatalogSnapshot | undefined {
+    return this.latestSnapshot;
   }
 
   modelCatalog(): readonly ProviderModel[] {
@@ -125,6 +154,7 @@ export class TraeContextModeBridge {
       const parsed = settingSchema.safeParse(message.params);
       if (parsed.success) {
         const state = this.sessions.get(parsed.data.sessionId);
+        if (state && !state.changing) this.syncCatalog(state);
         if (state && isSelectionSetting(state, parsed.data.configId)) {
           if (state.changing)
             return { response: rpcError(message.id, "Model configuration is already changing") };
@@ -148,7 +178,10 @@ export class TraeContextModeBridge {
             message: {
               ...message,
               method: "session/set_model",
-              params: { sessionId: parsed.data.sessionId, modelId: selected.nativeId },
+              params: {
+                sessionId: parsed.data.sessionId,
+                modelId: resolveWireId(selected, this.modelVariants),
+              },
             },
           };
         }
@@ -156,6 +189,25 @@ export class TraeContextModeBridge {
           return {
             response: rpcError(message.id, "TRAE CLI did not expose context mode for this session"),
           };
+        }
+        const nativeSession = this.nativeSessions.get(parsed.data.sessionId);
+        if (
+          nativeSession &&
+          parsed.data.configId === nativeSession.modelOptionId &&
+          typeof parsed.data.value === "string"
+        ) {
+          this.syncNativeAliases(nativeSession);
+          const nativeValue = nativeSession.reverseAliases.get(parsed.data.value);
+          this.pending.set(message.id, request);
+          if (nativeValue !== undefined) {
+            return {
+              message: {
+                ...message,
+                params: { ...parsed.data, value: nativeValue },
+              },
+            };
+          }
+          return { message };
         }
       }
     }
@@ -180,29 +232,124 @@ export class TraeContextModeBridge {
     const params = paramsSchema.safeParse(request.params);
     if (request.method === "session/close" && params.success) {
       this.sessions.delete(params.data.sessionId);
+      this.nativeSessions.delete(params.data.sessionId);
       return [message];
     }
     const snapshot = z.object({ configOptions: z.array(configSchema) }).safeParse(message.result);
     const existing = params.success ? this.sessions.get(params.data.sessionId) : undefined;
     if (existing && snapshot.success) {
-      updateOptions(existing, snapshot.data.configOptions);
+      this.syncCatalog(existing);
+      updateOptions(
+        existing,
+        normalizeModelOptions(snapshot.data.configOptions, existing.modelAliases),
+      );
+      if (existing.syncedCatalog) preserveCatalogModels(existing, existing.syncedCatalog);
       const result = z.record(z.string(), z.unknown()).parse(message.result);
       return [{ ...message, result: { ...result, configOptions: decorate(existing) } }];
     }
-    const result = sessionSchema.safeParse(message.result);
-    if (!result.success) return [message];
+    const nativeExisting = params.success
+      ? this.nativeSessions.get(params.data.sessionId)
+      : undefined;
+    if (nativeExisting && snapshot.success) {
+      this.syncNativeAliases(nativeExisting);
+      const model = findSelect(snapshot.data.configOptions, "model");
+      if (model) nativeExisting.modelOptionId = model.id;
+      const result = z.record(z.string(), z.unknown()).parse(message.result);
+      return [
+        {
+          ...message,
+          result: {
+            ...result,
+            configOptions: decorateModelOptions(
+              normalizeModelOptions(snapshot.data.configOptions, nativeExisting.modelAliases),
+            ),
+          },
+        },
+      ];
+    }
+    const native = sessionSchema.safeParse(message.result);
+    const aliases = native.success ? modelAliases(native.data) : new Map<string, string>();
+    const snapshotWithStableIds =
+      native.success && aliases.size
+        ? {
+            ...native.data,
+            configOptions: normalizeModelOptions(native.data.configOptions, aliases),
+          }
+        : message.result;
+    const result = sessionSchema.safeParse(snapshotWithStableIds);
     const sessionId = z.object({ sessionId: z.string() }).safeParse(message.result);
     const id = sessionId.success
       ? sessionId.data.sessionId
       : params.success
         ? params.data.sessionId
         : null;
+    if (!result.success) {
+      if (snapshot.success) {
+        if (id && hasNativeContext(snapshot.data.configOptions)) {
+          const modelOption = findSelect(snapshot.data.configOptions, "model");
+          this.sessions.delete(id);
+          this.nativeSessions.set(id, {
+            modelOptionId: modelOption?.id ?? null,
+            modelAliases: new Map(),
+            reverseAliases: new Map(),
+          });
+        }
+        const raw = z.record(z.string(), z.unknown()).parse(message.result);
+        return [
+          {
+            ...message,
+            result: { ...raw, configOptions: decorateModelOptions(snapshot.data.configOptions) },
+          },
+        ];
+      }
+      return [message];
+    }
     if (!id) return [message];
-    this.catalogState = createState(result.data, true);
-    const state = createState(result.data);
-    if (!state) return [{ ...message, result: result.data }];
+    this.catalogState = createState(result.data, aliases, this.modelVariants, true);
+    const catalogSnapshot = this.catalogState ? toCatalogSnapshot(this.catalogState) : undefined;
+    if (catalogSnapshot) this.latestSnapshot = catalogSnapshot;
+    const state = createState(result.data, aliases, this.modelVariants);
+    if (!state) {
+      if (hasNativeContext(result.data.configOptions)) {
+        const modelOption = findSelect(result.data.configOptions, "model");
+        this.sessions.delete(id);
+        this.nativeSessions.set(id, {
+          modelOptionId: modelOption?.id ?? null,
+          modelAliases: new Map(aliases),
+          reverseAliases: new Map([...aliases].map(([alias, target]) => [target, alias])),
+          syncedCatalog: catalogSnapshot,
+        });
+      }
+      return [
+        {
+          ...message,
+          result: {
+            ...result.data,
+            configOptions: decorateModelOptions(result.data.configOptions),
+          },
+        },
+      ];
+    }
+    state.syncedCatalog = catalogSnapshot;
+    this.nativeSessions.delete(id);
     this.sessions.set(id, state);
     return [{ ...message, result: { ...result.data, configOptions: decorate(state) } }];
+  }
+
+  private syncCatalog(state: SessionState): void {
+    const catalog = this.sharedCatalog?.();
+    if (!catalog || catalog === state.syncedCatalog) return;
+    mergeCatalog(state, catalog);
+  }
+
+  private syncNativeAliases(nativeState: NativeSessionState): void {
+    const catalog = this.sharedCatalog?.();
+    if (!catalog || catalog === nativeState.syncedCatalog) return;
+    for (const [alias, id] of catalog.modelAliases) {
+      nativeState.modelAliases.set(alias, id);
+      nativeState.reverseAliases.set(id, alias);
+    }
+    nativeState.syncedCatalog = catalog;
   }
 
   private notification(message: Extract<AcpStreamMessage, { method: string }>): AcpStreamMessage[] {
@@ -210,14 +357,38 @@ export class TraeContextModeBridge {
     const parsed = updateSchema.safeParse(message.params);
     if (!parsed.success) return [message];
     const state = this.sessions.get(parsed.data.sessionId);
-    if (!state) return [message];
     const update = parsed.data.update;
     if (update.sessionUpdate !== "config_option_update") return [message];
+    if (!state) {
+      const nativeSession = this.nativeSessions.get(parsed.data.sessionId);
+      if (!nativeSession) return [message];
+      const options = z.object({ configOptions: z.array(configSchema) }).safeParse(update);
+      if (!options.success) return [message];
+      this.syncNativeAliases(nativeSession);
+      const model = findSelect(options.data.configOptions, "model");
+      if (model) nativeSession.modelOptionId = model.id;
+      return [
+        {
+          ...message,
+          params: {
+            ...parsed.data,
+            update: {
+              ...update,
+              configOptions: decorateModelOptions(
+                normalizeModelOptions(options.data.configOptions, nativeSession.modelAliases),
+              ),
+            },
+          },
+        },
+      ];
+    }
     // Do not publish a partial snapshot while the legacy setter is in flight.
     if (state.changing) return [];
     const options = z.object({ configOptions: z.array(configSchema) }).safeParse(update);
     if (!options.success) return [message];
-    updateOptions(state, options.data.configOptions);
+    this.syncCatalog(state);
+    updateOptions(state, normalizeModelOptions(options.data.configOptions, state.modelAliases));
+    if (state.syncedCatalog) preserveCatalogModels(state, state.syncedCatalog);
     const model = findSelect(state.options, "model");
     const thinking = findSelect(state.options, "thought_level");
     const selected = state.selections.find(
@@ -249,6 +420,108 @@ export class TraeContextModeBridge {
   }
 }
 
+function toCatalogSnapshot(state: SessionState): ModelCatalogSnapshot {
+  return {
+    modelOption: state.modelOption,
+    thinkingOption: state.thinkingOption,
+    modelAliases: new Map(state.modelAliases),
+    selections: state.selections.map((selection) => ({ ...selection })),
+  };
+}
+
+function mergeCatalog(state: SessionState, catalog: ModelCatalogSnapshot): void {
+  const aliases = new Map(state.modelAliases);
+  for (const [alias, id] of catalog.modelAliases) aliases.set(alias, id);
+  state.modelAliases = aliases;
+
+  const current = state.selected;
+  const selections = catalog.selections.map((selection) => ({ ...selection }));
+  const hasCurrentModel = selections.some((candidate) => candidate.model === current.model);
+  if (!hasCurrentModel) {
+    // Keep the active session's current model selectable if it was retired from
+    // the account-wide catalog so thinking/context switches keep working.
+    for (const candidate of state.selections) {
+      if (candidate.model === current.model) selections.push({ ...candidate });
+    }
+  } else if (
+    !selections.some(
+      (candidate) =>
+        candidate.model === current.model &&
+        candidate.context === current.context &&
+        candidate.thinking === current.thinking,
+    )
+  ) {
+    selections.push({ ...current });
+  }
+  state.selections = selections;
+  state.selected =
+    selections.find(
+      (candidate) =>
+        candidate.model === current.model &&
+        candidate.context === current.context &&
+        candidate.thinking === current.thinking,
+    ) ?? current;
+
+  const nextModelOption = mergeCatalogModelOption(
+    state.modelOption,
+    catalog.modelOption,
+    current.model,
+  );
+  state.modelOption = nextModelOption;
+  state.options = state.options.map((option) =>
+    option.type === "select" && option.category === "model" ? nextModelOption : option,
+  );
+
+  if (catalog.thinkingOption) {
+    if (!state.thinkingOption) {
+      state.thinkingOption = {
+        ...catalog.thinkingOption,
+        options: [...catalog.thinkingOption.options],
+      };
+    } else {
+      const existingValues = new Set(values(state.thinkingOption).map((entry) => entry.value));
+      const added = values(catalog.thinkingOption).filter(
+        (entry) => !existingValues.has(entry.value),
+      );
+      if (added.length > 0) {
+        state.thinkingOption = {
+          ...state.thinkingOption,
+          options: [...state.thinkingOption.options, ...added],
+        };
+      }
+    }
+  }
+
+  state.syncedCatalog = catalog;
+}
+
+function mergeCatalogModelOption(current: Select, catalog: Select, selectedModel: string): Select {
+  const options = [...catalog.options];
+  if (!values(catalog).some((entry) => entry.value === selectedModel)) {
+    const retained = values(current).find((entry) => entry.value === selectedModel);
+    if (retained) options.push(retained);
+  }
+  return {
+    ...current,
+    currentValue: selectedModel,
+    options,
+  };
+}
+
+function preserveCatalogModels(state: SessionState, catalog: ModelCatalogSnapshot): void {
+  const existing = new Set(values(state.modelOption).map((entry) => entry.value));
+  const missing = values(catalog.modelOption).filter((entry) => !existing.has(entry.value));
+  if (missing.length === 0) return;
+  const nextModelOption: Select = {
+    ...state.modelOption,
+    options: [...state.modelOption.options, ...missing],
+  };
+  state.modelOption = nextModelOption;
+  state.options = state.options.map((option) =>
+    option.type === "select" && option.category === "model" ? nextModelOption : option,
+  );
+}
+
 function updateOptions(state: SessionState, options: Config[]): void {
   const restored = [...options];
   const model = findSelect(restored, "model");
@@ -269,6 +542,8 @@ function updateOptions(state: SessionState, options: Config[]): void {
 
 function createState(
   response: z.infer<typeof sessionSchema>,
+  aliases: ReadonlyMap<string, string>,
+  modelVariants?: (modelId: string) => ModelBackendVariants | undefined,
   forCatalog = false,
 ): SessionState | null {
   // A future native model_config control owns context selection without this bridge.
@@ -291,6 +566,7 @@ function createState(
     const metadata = metadataSchema.safeParse(model._meta);
     const supportsMax = metadata.success && metadata.data.trae.supportsMaxMode;
     const hasBareModel = native.some((entry) => entry.modelId === model.value);
+    const modelSelections: ModelSelection[] = [];
     for (const entry of native) {
       const suffix = entry.modelId
         .slice(model.value.length + 1)
@@ -302,22 +578,71 @@ function createState(
         context = "max";
         thinking = suffix[1] ?? null;
       } else if (suffix.length > 1) continue;
-      selections.push({ nativeId: entry.modelId, model: model.value, context, thinking });
+      modelSelections.push({
+        nativeId: entry.modelId,
+        wireId: entry.modelId,
+        model: model.value,
+        context,
+        thinking,
+      });
     }
+    if (
+      supportsMax &&
+      hasBareModel &&
+      modelSelections.length === 1 &&
+      modelSelections[0].context === "standard" &&
+      modelSelections[0].thinking === null
+    ) {
+      // TRAE CLI omits a legacy max variant from availableModels for fixed-reasoning
+      // models that still support Max context.
+      // Switching via the backend variant keys (<id>__dev / <id>__max) activates
+      // and resets the extended context window directly.
+      modelSelections[0].bareBackendVariant = true;
+      modelSelections.push({
+        nativeId: `${model.value}__max`,
+        wireId: `${model.value}__max`,
+        model: model.value,
+        context: "max",
+        thinking: null,
+        bareBackendVariant: true,
+      });
+    }
+    selections.push(...modelSelections);
   }
   if (selections.length === 0) return null;
-  const selected = selections.find(
-    (selection) => selection.nativeId === response.models.currentModelId,
+  const selected = selections.find((selection) =>
+    matchesCurrentModel(selection, response.models.currentModelId, modelVariants),
   );
   if (!selected) return null;
   return {
     options: response.configOptions,
     modelOption,
     thinkingOption: findSelect(response.configOptions, "thought_level"),
+    modelAliases: aliases,
     selections,
     selected,
     changing: false,
   };
+}
+
+function resolveWireId(
+  selection: ModelSelection,
+  modelVariants?: (modelId: string) => ModelBackendVariants | undefined,
+): string {
+  if (!selection.bareBackendVariant) return selection.wireId;
+  const variants = modelVariants?.(selection.model);
+  if (selection.context === "max") return variants?.maxKey ?? `${selection.model}__max`;
+  return variants?.standardKey ?? `${selection.model}__dev`;
+}
+
+function matchesCurrentModel(
+  selection: ModelSelection,
+  currentModelId: string,
+  modelVariants?: (modelId: string) => ModelBackendVariants | undefined,
+): boolean {
+  if (selection.nativeId === currentModelId) return true;
+  if (!selection.bareBackendVariant) return false;
+  return resolveWireId(selection, modelVariants) === currentModelId;
 }
 
 function selectChange(
@@ -336,7 +661,8 @@ function selectChange(
         candidate.thinking === value,
     );
   }
-  const model = id === state.modelOption.id ? value : current.model;
+  const model =
+    id === state.modelOption.id ? (state.modelAliases.get(value) ?? value) : current.model;
   let context = current.context;
   if (id === CONTEXT_MODE_ID) {
     if (value !== "standard" && value !== "max") return undefined;
@@ -454,6 +780,82 @@ function values(option: Select): Value[] {
   return option.options.flatMap((entry) =>
     "group" in entry ? groupSchema.parse(entry).options : [valueSchema.parse(entry)],
   );
+}
+
+// TRAE 0.220 uses display names in configOptions and config IDs in legacy variants.
+// Match the names carried by the variants and keep Paseo's model IDs stable.
+function modelAliases(response: z.infer<typeof sessionSchema>): Map<string, string> {
+  const model = findSelect(response.configOptions, "model");
+  const aliases = new Map<string, string>();
+  if (!model) return aliases;
+  const choices = values(model);
+  const variants = response.models.availableModels;
+  const idsByName = new Map<string, Set<string>>();
+  for (const { modelId, name } of variants) {
+    // Legacy variant labels append "(level)" or "(level, max)" to the model name.
+    const match = /^(.*) \(([^,()]+)(, max)?\)$/.exec(name);
+    const suffix = match ? `/${match[3] ? "max/" : ""}${match[2]}` : "";
+    const isVariant = suffix !== "" && modelId.endsWith(suffix);
+    const displayName = isVariant ? match![1] : name;
+    const id = isVariant ? modelId.slice(0, -suffix.length) : modelId;
+    const ids = idsByName.get(displayName) ?? new Set<string>();
+    ids.add(id);
+    idsByName.set(displayName, ids);
+  }
+  for (const choice of choices) {
+    const ids = idsByName.get(choice.name);
+    if (ids?.size !== 1 || choices.some((other) => other !== choice && other.name === choice.name))
+      continue;
+    const id = ids.values().next().value!;
+    if (
+      choices.some((other) => other.value === id) ||
+      variants.some(
+        (variant) =>
+          variant.modelId === choice.value || variant.modelId.startsWith(choice.value + "/"),
+      )
+    )
+      continue;
+    aliases.set(choice.value, id);
+  }
+  return aliases;
+}
+
+function normalizeModelOptions(options: Config[], aliases: ReadonlyMap<string, string>): Config[] {
+  if (aliases.size === 0) return options;
+  const normalize = (choice: Value): Value => ({
+    ...choice,
+    value: aliases.get(choice.value) ?? choice.value,
+  });
+  return options.map((option) => {
+    if (option.type !== "select" || option.category !== "model") return option;
+    return {
+      ...option,
+      currentValue: aliases.get(option.currentValue) ?? option.currentValue,
+      options: option.options.map((entry) => {
+        if ("group" in entry) {
+          const group = groupSchema.parse(entry);
+          return { ...group, options: group.options.map(normalize) };
+        }
+        return normalize(valueSchema.parse(entry));
+      }),
+    };
+  });
+}
+
+function decorateModelOptions(options: Config[]): Config[] {
+  return options.map((option) => {
+    if (option.type !== "select" || option.category !== "model") return option;
+    return {
+      ...option,
+      options: option.options.map((entry) => {
+        if ("group" in entry) {
+          const group = groupSchema.parse(entry);
+          return { ...group, options: group.options.map(modelLoadValue) };
+        }
+        return modelLoadValue(valueSchema.parse(entry));
+      }),
+    };
+  });
 }
 
 function modelLoadValue(value: Value): Value {

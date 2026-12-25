@@ -28,49 +28,42 @@ const event = (extra: Partial<UsageEvent> = {}): UsageEvent => ({
 
 describe("Models.dev costs", () => {
   it.each([
-    ["DeepSeek-V4.1-Flash", 0.00924],
-    ["deepseek-v4.1-flash__max", 0.00924],
-    ["DeepSeek V4.1 Flash", 0.00924],
-    ["deepseek/deepseek-v4.1-flash", 0.00924],
     ["deepseek-flash", 0.00924],
-    ["DeepSeek-V4-Flash", 0.00924],
-    ["DeepSeek-V4-Pro", 0.03476],
-    ["deepseek-v4-pro__max", 0.03476],
-  ])(
-    "resolves %s to official rates despite dated canonical IDs and reseller collisions",
-    (model, expected) => {
-      const catalog = new ModelPriceCatalog(
-        parseModelPrices({
-          reseller: {
-            models: Object.fromEntries(
-              ["deepseek-flash", "deepseek-v4.1-flash", "deepseek-v4-flash", "deepseek-v4-pro"].map(
-                (id) => [
-                  id,
-                  {
-                    name: id,
-                    canonical_model_id: `deepseek/${id}`,
-                    cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
-                  },
-                ],
-              ),
-            ),
-          },
-          ...modelPrices,
-        }),
-      );
-      expect(catalog.cost(event({ model }))).toBeCloseTo(expected, 8);
-    },
-  );
+    ["deepseek-flash__max", 0.00924],
+    ["deepseek/deepseek-flash", 0.00924],
+    ["deepseek-chat", 0.03476],
+    ["deepseek-chat__max", 0.03476],
+  ])("resolves %s to official rates despite reseller collisions", (model, expected) => {
+    const catalog = new ModelPriceCatalog(
+      parseModelPrices({
+        reseller: {
+          models: Object.fromEntries(
+            ["deepseek-flash", "deepseek-chat"].map((id) => [
+              id,
+              {
+                name: id,
+                canonical_model_id: `deepseek/${id}`,
+                cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+              },
+            ]),
+          ),
+        },
+        ...modelPrices,
+      }),
+    );
+    expect(catalog.cost(event({ model }))).toBeCloseTo(expected, 8);
+  });
 
   it.each([0, 15_000, null])(
     "bills DeepSeek cache creation as ordinary input when the counter is %s",
     (cacheCreationTokens) => {
-      expect(
-        testPrices.cost(event({ model: "deepseek-v4.1-flash", cacheCreationTokens })),
-      ).toBeCloseTo(0.00924, 8);
+      expect(testPrices.cost(event({ model: "deepseek-flash", cacheCreationTokens }))).toBeCloseTo(
+        0.00924,
+        8,
+      );
       expect(
         testPrices.cost(
-          event({ model: "deepseek-v4.1-flash", cacheCreationTokens, cachedTokens: null }),
+          event({ model: "deepseek-flash", cacheCreationTokens, cachedTokens: null }),
         ),
       ).toBeNull();
     },
@@ -84,40 +77,25 @@ describe("Models.dev costs", () => {
         ...response,
         reseller: {
           models: {
-            "deepseek-v4.1-flash": {
-              canonical_model_id: "deepseek/deepseek-v4.1-flash",
+            "deepseek-flash": {
+              canonical_model_id: "deepseek/deepseek-flash",
               cost: { input: 1, output: 2, cache_read: 0.1, cache_write: 3 },
             },
           },
         },
       }),
     );
-    expect(catalog.cost(event({ model: "deepseek-v4.1-flash" }))).toBeCloseTo(0.03699, 8);
-    expect(catalog.cost(event({ model: "reseller/deepseek-v4.1-flash" }))).toBeCloseTo(0.078, 8);
+    expect(catalog.cost(event({ model: "deepseek-flash" }))).toBeCloseTo(0.03699, 8);
+    expect(catalog.cost(event({ model: "reseller/deepseek-flash" }))).toBeCloseTo(0.078, 8);
     expect(catalog.cost(event({ model: "deepseek-v9-flash" }))).toBeNull();
     expect(
       catalog.cost(
-        event({ model: "deepseek-v4.1-flash", cachedTokens: 100_000, cacheCreationTokens: 1 }),
+        event({ model: "deepseek-flash", cachedTokens: 100_000, cacheCreationTokens: 1 }),
       ),
     ).toBeNull();
-    expect(testPrices.cost(event({ model: "fixture-model-a", cacheCreationTokens: null }))).toBeNull();
-  });
-
-  it("prefers a dedicated official model entry over its compatibility alias", () => {
-    const catalog = new ModelPriceCatalog(
-      parseModelPrices({
-        deepseek: {
-          models: {
-            ...modelPrices.deepseek.models,
-            "deepseek-v4.1-flash": {
-              canonical_model_id: "deepseek/deepseek-v4.1-flash",
-              cost: { input: 0.3, output: 1.2, cache_read: 0.006 },
-            },
-          },
-        },
-      }),
-    );
-    expect(catalog.cost(event({ model: "deepseek-v4.1-flash" }))).toBeCloseTo(0.01848, 8);
+    expect(
+      testPrices.cost(event({ model: "fixture-model-a", cacheCreationTokens: null })),
+    ).toBeNull();
   });
 
   it("prices ordinary input, reads, writes and output once, without adding reasoning", () => {

@@ -27,6 +27,7 @@ interface TraceFile {
 // ACP omits code-mode exec wrappers and some nested tools. Count the native
 // dispatch events instead of visible thoughts, tool titles, or JS source text.
 // TRAE CLI 0.214.1 trace bundle schema 1, verified with a local fixture provider.
+// TRAE CLI 0.222.0-alpha.4 uses TRAE turn names under the same schema.
 export class TraeCallCounts {
   private readonly files = new Map<string, TraceFile>();
   private readonly abort = new AbortController();
@@ -141,20 +142,23 @@ export class TraeCallCounts {
       while ((newline = buffer.indexOf(10, start)) !== -1) {
         const record = JSON.parse(buffer.toString("utf8", start, newline));
         if (record.schema_version !== 1) throw new Error("Unsupported call trace");
-        if (record.thread_id === nativeId && typeof record.codex_turn_id === "string") {
-          let calls = file.turns.get(record.codex_turn_id);
+        const turnId = record.trae_turn_id ?? record.codex_turn_id;
+        if (record.thread_id === nativeId && typeof turnId === "string") {
+          let calls = file.turns.get(turnId);
           if (!calls) {
             calls = { complete: false, models: new Set(), tools: new Set() };
-            file.turns.set(record.codex_turn_id, calls);
+            file.turns.set(turnId, calls);
           }
           const payload = record.payload;
           switch (payload?.type) {
             case "codex_turn_started":
+            case "trae_turn_started":
               if (!Number.isSafeInteger(record.wall_time_unix_ms))
                 throw new Error("Invalid call time");
               calls.startedAt ??= record.wall_time_unix_ms;
               break;
             case "codex_turn_ended":
+            case "trae_turn_ended":
               calls.complete = true;
               break;
             case "inference_started":

@@ -2,18 +2,7 @@ import { realpath } from "node:fs/promises";
 import { normalize } from "node:path";
 import type { ProviderPersistence } from "@getpaseo/plugin/server/provider";
 
-export function nativeSessionIdFromHandle(handle: string | null | undefined): string | undefined {
-  if (!handle) return undefined;
-  if (!handle.startsWith("plugin:")) return handle;
-  try {
-    const persistence = JSON.parse(handle.slice("plugin:".length));
-    return typeof persistence?.data?.sessionId === "string"
-      ? persistence.data.sessionId
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
+export { nativeSessionIdFromHandle } from "../shared/session-persistence.js";
 
 export async function canonicalSessionCwd(cwd: string): Promise<string> {
   const path = await realpath(cwd).catch(() => normalize(cwd));

@@ -1,9 +1,10 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createSessionTitleFilter } from "../shared/session-filter.js";
 import { QUESTION_TOOL_GUIDANCE, cleanTraePrompt } from "./prompt-text.js";
-import { listTraeSessions } from "./session-list.js";
+import { listTraeSessions, TraeSessionCatalog } from "./session-list.js";
 import { TraeSessionPreviews } from "./session-previews.js";
 
 const ID = "01a17663-4bf7-78c3-b7ce-30feff5fac35";
@@ -15,7 +16,7 @@ afterEach(async () => {
 });
 
 async function fixture(records: unknown[]) {
-  const root = await mkdtemp(join(tmpdir(), "trae-session-list-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "trae-session-list-")));
   directories.push(root);
   const day = join(root, "sessions", "2026", "10", "26");
   await mkdir(day, { recursive: true });
@@ -31,6 +32,46 @@ async function fixture(records: unknown[]) {
 }
 
 describe("TRAE session import listing", () => {
+  it("matches cleaned titles without using the preview or source directory as a title", async () => {
+    const { env } = await fixture([
+      { type: "session_meta", payload: { id: ID } },
+      { type: "event_msg", payload: { type: "user_message", message: "Hidden preview" } },
+    ]);
+    const request = vi.fn().mockResolvedValue({
+      sessions: [
+        { sessionId: "preview-only", cwd: "/Hidden", title: "Other" },
+        { sessionId: ID, cwd: "/Hidden", title: `Allowed${QUESTION_TOOL_GUIDANCE}` },
+      ],
+    });
+    const catalog = new TraeSessionCatalog(env, async () =>
+      createSessionTitleFilter({ include: "^Allowed$", exclude: "Hidden" }),
+    );
+    expect(await catalog.list(request, { type: "sessions", requestId: "list" })).toMatchObject([
+      { title: "Allowed", description: "Hidden preview", cwd: "/Hidden" },
+    ]);
+  });
+
+  it("matches missing titles as empty text even when their previews match the include rule", async () => {
+    const { env } = await fixture([
+      { type: "session_meta", payload: { id: ID } },
+      { type: "event_msg", payload: { type: "user_message", message: "Allowed preview" } },
+    ]);
+    let include = "Allowed";
+    const catalog = new TraeSessionCatalog(env, async () =>
+      createSessionTitleFilter({ include, exclude: "" }),
+    );
+    const request = vi.fn().mockResolvedValue({
+      sessions: [{ sessionId: ID, cwd: "/Allowed", title: null }],
+    });
+    const input = { type: "sessions", requestId: "list" } as const;
+    expect(await catalog.list(request, input)).toEqual([]);
+    include = "^$";
+    expect(await catalog.list(request, input)).toMatchObject([
+      { title: undefined, description: "Allowed preview" },
+    ]);
+    expect(request).toHaveBeenCalledOnce();
+  });
+
   it("shows real prompt previews from paginated rollouts, cleans old titles, and filters internal sessions", async () => {
     const { env } = await fixture([
       { type: "session_meta", payload: { id: ID } },

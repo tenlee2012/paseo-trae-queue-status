@@ -26,7 +26,37 @@ function chunk(sessionUpdate: string, text: string, messageId?: string) {
   return { sessionUpdate, content: { type: "text", text }, ...(messageId ? { messageId } : {}) };
 }
 
+const image = (messageId: string) => ({
+  sessionUpdate: "user_message_chunk",
+  messageId,
+  content: { type: "image", mimeType: "image/png", data: "cG5n" },
+});
+
 describe("TRAE history replay", () => {
+  it("keeps image-only user identities in replay without copying image bytes into timeline data", () => {
+    expect(
+      replay([
+        image("first"),
+        image("first"),
+        image("second"),
+        chunk("agent_message_chunk", "reply", "reply"),
+      ]),
+    ).toEqual([
+      { type: "user_message", id: '["user_message_chunk","first"]', messageId: "first", text: "" },
+      {
+        type: "user_message",
+        id: '["user_message_chunk","second"]',
+        messageId: "second",
+        text: "",
+      },
+      {
+        type: "assistant_message",
+        id: '["agent_message_chunk","reply"]',
+        messageId: "reply",
+        text: "reply",
+      },
+    ]);
+  });
   it("separates user, reasoning and reply sharing an ID while accumulating each kind", () => {
     const rows = replay([
       chunk("user_message_chunk", "QUESTION", "shared"),
@@ -113,5 +143,48 @@ describe("TRAE history replay", () => {
       error: { code: -32603, message: "Failed" },
     };
     expect(bridge.incoming(failure)).toEqual([failure]);
+  });
+
+  it("keeps cross-turn reused messageIds as separate timeline items in history replay", () => {
+    const rows = replay([
+      chunk("user_message_chunk", "第一问", "msg_u1"),
+      chunk("agent_message_chunk", "上午旧答复", "msg_812"),
+      chunk("user_message_chunk", "第二问", "msg_u2"),
+      chunk("agent_message_chunk", "中间进度", "msg_673"),
+      chunk("agent_message_chunk", "最终报告第一段", "msg_812"),
+      chunk("agent_message_chunk", "，第二段", "msg_812"),
+    ]);
+    expect(rows).toEqual([
+      {
+        type: "user_message",
+        id: '["user_message_chunk","msg_u1"]',
+        messageId: "msg_u1",
+        text: "第一问",
+      },
+      {
+        type: "assistant_message",
+        id: '["agent_message_chunk","msg_812"]',
+        messageId: "msg_812",
+        text: "上午旧答复",
+      },
+      {
+        type: "user_message",
+        id: '["user_message_chunk","msg_u2"]',
+        messageId: "msg_u2",
+        text: "第二问",
+      },
+      {
+        type: "assistant_message",
+        id: '["agent_message_chunk","msg_673"]',
+        messageId: "msg_673",
+        text: "中间进度",
+      },
+      {
+        type: "assistant_message",
+        id: '["agent_message_chunk","trae-msg-occurrence:2:msg_812"]',
+        messageId: "trae-msg-occurrence:2:msg_812",
+        text: "最终报告第一段，第二段",
+      },
+    ]);
   });
 });

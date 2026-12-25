@@ -4,8 +4,8 @@ import { emptySessionUsage, type SessionUsageSnapshot } from "../shared/session-
 import { nativeSessionIdFromHandle } from "./session-persistence.js";
 import { SessionUsageFile } from "./session-usage-file.js";
 import { addCosts, emptyPriceCatalog, type ModelPricingSource } from "./model-pricing.js";
-import type { getTurnCost } from "../shared/turn-usage.js";
-import { findTurnCostEvents } from "./turn-cost.js";
+import type { getTurnCost, getTurnUsage } from "../shared/turn-usage.js";
+import { findAttributedTurnEvents, findTurnCostEvents, sumTurnUsage } from "./turn-cost.js";
 
 interface CachedSession {
   abort: AbortController;
@@ -87,6 +87,25 @@ export class TraeSessionUsage {
     }
   }
 
+  async getTurnUsage(
+    paseo: PaseoApi,
+    { agentId, source }: RpcInput<typeof getTurnUsage>,
+  ): Promise<RpcOutput<typeof getTurnUsage>> {
+    if (this.disposed) return null;
+    try {
+      if ((await this.resolveSessionId(paseo, agentId)) !== source.sessionId) return null;
+      const snapshot = await this.read(source.sessionId);
+      const session = this.sessions.get(source.sessionId);
+      if (snapshot.refreshError || !session || session.abort.signal.aborted) return null;
+      const events = findAttributedTurnEvents(session.file.rollout, source.turnIds);
+      if (!events) return null;
+      const prices = (await this.pricing?.getCatalog()) ?? emptyPriceCatalog;
+      return session.abort.signal.aborted ? null : sumTurnUsage(events, prices);
+    } catch {
+      return null;
+    }
+  }
+
   private async resolveSessionId(paseo: PaseoApi, agentId: string): Promise<string | undefined> {
     // Resolve paths from the daemon's agent, never a client-supplied native ID.
     const result = await paseo.agents.ref(agentId).refresh();
@@ -105,7 +124,7 @@ export class TraeSessionUsage {
     this.sessions.clear();
   }
 
-  private read(sessionId: string): Promise<SessionUsageSnapshot> {
+  read(sessionId: string, { fresh = false } = {}): Promise<SessionUsageSnapshot> {
     if (this.disposed) return Promise.resolve(unavailable());
     let session = this.sessions.get(sessionId);
     if (!session) {
@@ -125,8 +144,9 @@ export class TraeSessionUsage {
     // client visits many archived conversations over a long daemon lifetime.
     this.sessions.delete(sessionId);
     this.sessions.set(sessionId, session);
-    if (session.pending) return session.pending;
-    if (session.snapshot && this.now() - session.readAt < this.intervalMs)
+    if (session.pending)
+      return fresh ? session.pending.then(() => this.read(sessionId, { fresh })) : session.pending;
+    if (!fresh && session.snapshot && this.now() - session.readAt < this.intervalMs)
       return Promise.resolve(session.snapshot);
     const cached = session;
     cached.pending = this.readFile(sessionId, cached).finally(() => {

@@ -41,16 +41,6 @@ const cacheSchema = z.object({
 });
 type PriceCache = z.output<typeof cacheSchema>;
 
-// TRAE uses the model family name; DeepSeek serves V4.1 Flash through this API
-// ID. Keep the alias scoped to the official provider and read all rates from
-// Models.dev, including after the provider updates its dated canonical model.
-// https://api-docs.deepseek.com/quick_start/pricing/
-const officialModelAliases = new Map([
-  ["deepseek-v4.1-flash", "deepseek/deepseek-flash"],
-  ["deepseek v4.1 flash", "deepseek/deepseek-flash"],
-  ["deepseek/deepseek-v4.1-flash", "deepseek/deepseek-flash"],
-]);
-
 export interface ModelPricingSource {
   getCatalog(): Promise<ModelPriceCatalog>;
 }
@@ -58,10 +48,12 @@ export interface ModelPricingSource {
 // Only explicit model IDs/names are matched. In particular, a gateway's cheap
 // price must not win over the model lab's own price because of catalog order.
 export class ModelPriceCatalog {
-  private readonly aliases = new Map<string, ModelPrice[]>();
-  private readonly qualified = new Map<string, ModelPrice>();
+  private readonly aliases: Map<string, ModelPrice[]>;
+  private readonly qualified: Map<string, ModelPrice>;
 
   constructor(prices: ModelPrice[] = []) {
+    this.aliases = new Map<string, ModelPrice[]>();
+    this.qualified = new Map<string, ModelPrice>();
     for (const price of prices) {
       this.qualified.set(normalizeUsageModel(`${price.provider}/${price.id}`), price);
       for (const key of new Set(
@@ -79,21 +71,7 @@ export class ModelPriceCatalog {
   cost(event: UsageEvent): number | null {
     if (event.tokens === 0) return 0;
     if (!event.model) return null;
-    const model = normalizeUsageModel(event.model);
-    const candidates = this.aliases.get(model) ?? [];
-    const originals = candidates.filter(
-      (price) =>
-        price.canonical &&
-        normalizeUsageModel(price.canonical).startsWith(`${price.provider.toLowerCase()}/`),
-    );
-    const exactOriginals = originals.filter(
-      (candidate) => normalizeUsageModel(candidate.id) === model,
-    );
-    const price =
-      this.qualified.get(model) ??
-      (exactOriginals.length === 1 ? exactOriginals[0] : undefined) ??
-      this.qualified.get(officialModelAliases.get(model) ?? "") ??
-      (originals.length === 1 ? originals[0] : candidates.length === 1 ? candidates[0] : undefined);
+    const price = this.resolvePrice(event.model);
     if (!price) return null;
     const rates = { ...price.cost };
     // Select a tier per request, using total input (including cached input),
@@ -127,6 +105,24 @@ export class ModelPriceCatalog {
         event.outputTokens * rates.output) /
       1_000_000;
     return Number.isFinite(cost) ? cost : null;
+  }
+
+  private resolvePrice(modelName: string): ModelPrice | undefined {
+    const model = normalizeUsageModel(modelName);
+    const candidates = this.aliases.get(model) ?? [];
+    const originals = candidates.filter(
+      (price) =>
+        price.canonical &&
+        normalizeUsageModel(price.canonical).startsWith(`${price.provider.toLowerCase()}/`),
+    );
+    const exactOriginals = originals.filter(
+      (candidate) => normalizeUsageModel(candidate.id) === model,
+    );
+    return (
+      this.qualified.get(model) ??
+      (exactOriginals.length === 1 ? exactOriginals[0] : undefined) ??
+      (originals.length === 1 ? originals[0] : candidates.length === 1 ? candidates[0] : undefined)
+    );
   }
 }
 

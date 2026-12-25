@@ -5,6 +5,7 @@ export interface UsageEvent {
   timestamp: number;
   model: string | null;
   turnId: string | null;
+  cwd?: string | null;
   inputTokens: number;
   outputTokens: number;
   tokens: number;
@@ -24,9 +25,14 @@ interface TokenUsage {
 export class UsageRollout {
   readonly events = new Map<string, UsageEvent>();
   readonly turns = new Map<string, number>();
-  private sessionId: string | null = null;
+  sessionId: string | null = null;
+  parentSessionId: string | null = null;
+  title: string | null = null;
+  isSubagent = false;
   private model: string | null = null;
+  private cwd: string | null = null;
   private turnId: string | null = null;
+  private turnContexts = new Map<string, { cwd: string | null; model: string | null }>();
   private hasUsageRecords = false;
   private previousTotal: TokenUsage | null = null;
   private pending = new Map<string, UsageEvent>();
@@ -60,11 +66,19 @@ export class UsageRollout {
     const payload = object(record.payload);
     if (type === "session_meta") {
       this.sessionId = string(payload.id) ?? string(payload.session_id) ?? this.sessionId;
+      this.title = string(payload.title) ?? string(payload.agent_nickname) ?? this.title;
+      this.cwd = string(payload.cwd) ?? this.cwd;
+      const subagent = object(object(payload.source).subagent);
+      this.parentSessionId = string(object(subagent.thread_spawn).parent_thread_id);
+      this.isSubagent = this.parentSessionId !== null;
       return;
     }
     if (type === "turn_context") {
       this.model = string(payload.model) ?? this.model;
+      this.cwd = string(payload.cwd) ?? this.cwd;
       this.observeTurn(payload.turn_id, record.timestamp);
+      const turnId = string(payload.turn_id);
+      if (turnId) this.turnContexts.set(turnId, { cwd: this.cwd, model: this.model });
       return;
     }
     if (type === "event_msg" && payload.type === "task_started") {
@@ -91,11 +105,13 @@ export class UsageRollout {
         usage.input,
         usage.output,
       ]);
+      const turnContext = turnId ? this.turnContexts.get(turnId) : undefined;
       const event = {
         key,
         timestamp,
-        model: this.model,
+        model: turnContext ? turnContext.model : this.model,
         turnId,
+        cwd: turnContext ? turnContext.cwd : this.cwd,
         inputTokens: usage.input,
         outputTokens: usage.output,
         tokens: usage.input + usage.output,
@@ -112,8 +128,12 @@ export class UsageRollout {
     if (!info.total_token_usage) return; // Rate-limit-only update.
     const total = tokens(info.total_token_usage);
     const context = object(payload.context);
-    const model = string(context.model) ?? string(object(context.contextUsage).model) ?? this.model;
     const pending = this.pending.get(totalKey(total));
+    const model =
+      string(context.model) ??
+      string(object(context.contextUsage).model) ??
+      pending?.model ??
+      this.model;
     if (pending) {
       pending.model = model;
       this.pending.delete(totalKey(total));
@@ -137,6 +157,7 @@ export class UsageRollout {
           timestamp,
           model,
           turnId: this.turnId,
+          cwd: this.cwd,
           inputTokens: input,
           outputTokens: output,
           tokens: input + output,
@@ -160,6 +181,7 @@ export class UsageRollout {
     if (!Number.isFinite(timestamp)) throw new Error("Invalid turn timestamp");
     this.turnId = id;
     if (!this.turns.has(id)) this.turns.set(id, timestamp);
+    if (!this.turnContexts.has(id)) this.turnContexts.set(id, { cwd: this.cwd, model: this.model });
   }
 }
 

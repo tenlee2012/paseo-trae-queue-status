@@ -109,9 +109,208 @@ async function settle(action: () => void) {
 }
 const input = () => tree.root.findByProps({ testID: "trae-session-search" });
 const refresh = () => tree.root.findByProps({ testID: "trae-session-refresh" });
+const scopeButton = (scope: "workspace" | "all") =>
+  tree.root.findByProps({ testID: `trae-session-scope-${scope}` });
+const more = () => tree.root.findByProps({ children: "显示更多会话" }).parent!;
 const rendered = () => JSON.stringify(tree.toJSON());
 
 describe("workspace import panel interactions", () => {
+  it("starts with the current workspace scope and explains how to import from other directories", async () => {
+    mock.list.mockResolvedValue(response());
+    await render();
+    await settle(() => {});
+    expect(mock.list).toHaveBeenCalledWith({
+      workspaceId: "workspace-B",
+      scope: "workspace",
+      query: "",
+      limit: 50,
+    });
+    expect(scopeButton("workspace").props.accessibilityState.selected).toBe(true);
+    expect(scopeButton("all").props.accessibilityState.selected).toBe(false);
+    expect(rendered()).toContain("当前仅显示此目录的会话");
+    expect(rendered()).toContain("/workspace/B");
+  });
+
+  it("isolates scope caches without flashing previous rows and keeps the search input mounted", async () => {
+    const all = deferred<ReturnType<typeof response>>();
+    const workspaceSearch = deferred<ReturnType<typeof response>>();
+    mock.list
+      .mockResolvedValueOnce(response([entry("local", "Workspace conversation")]))
+      .mockReturnValueOnce(all.promise)
+      .mockResolvedValueOnce(response([entry("other-search", "Other directory search result")]))
+      .mockReturnValueOnce(workspaceSearch.promise);
+    await render();
+    await settle(() => {});
+    const originalInput = input();
+    await settle(() => scopeButton("all").props.onPress());
+    expect(rendered()).not.toContain("Workspace conversation");
+    expect(mock.list).toHaveBeenLastCalledWith({
+      workspaceId: "workspace-B",
+      scope: "all",
+      query: "",
+      limit: 50,
+    });
+    expect(rendered()).toContain("显示此主机全部目录的会话");
+    await settle(() => all.resolve(response([entry("other", "Other directory conversation")])));
+    await settle(() => input().props.onChangeText("Other"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    await settle(() => {});
+    expect(rendered()).toContain("Other directory search result");
+    await settle(() => scopeButton("workspace").props.onPress());
+    expect(mock.list).toHaveBeenLastCalledWith({
+      workspaceId: "workspace-B",
+      scope: "workspace",
+      query: "Other",
+      limit: 50,
+    });
+    expect(rendered()).not.toContain("Other directory search result");
+    expect(rendered()).not.toContain("Workspace conversation");
+    expect(rendered()).toContain("正在搜索");
+    expect(input()).toBe(originalInput);
+    expect(input().props.value).toBe("Other");
+    expect(mock.inputMounts).toBe(1);
+    await settle(() =>
+      workspaceSearch.resolve(response([entry("local-search", "Other local result")])),
+    );
+    expect(rendered()).toContain("Other local result");
+    await settle(() => scopeButton("all").props.onPress());
+    expect(rendered()).toContain("Other directory search result");
+    expect(rendered()).not.toContain("Other local result");
+    expect(mock.list).toHaveBeenCalledTimes(4);
+    expect(
+      cache.getQueryData([
+        "trae-workspace-imports",
+        "host-1",
+        "workspace-B",
+        "workspace",
+        "Other",
+        50,
+      ]),
+    ).toEqual(response([entry("local-search", "Other local result")]));
+    expect(
+      cache.getQueryData(["trae-workspace-imports", "host-1", "workspace-B", "all", "Other", 50]),
+    ).toEqual(response([entry("other-search", "Other directory search result")]));
+  });
+
+  it("resets the display limit in both directions when switching source scopes", async () => {
+    const page = (scope: "workspace" | "all", limit: number) =>
+      response(
+        Array.from({ length: limit }, (_, i) => entry(`${scope}-${i}`, `${scope} task ${i}`)),
+      );
+    const workspaceMore = deferred<ReturnType<typeof response>>();
+    const allInitial = deferred<ReturnType<typeof response>>();
+    const allMore = deferred<ReturnType<typeof response>>();
+    mock.list
+      .mockResolvedValueOnce(page("workspace", 50))
+      .mockReturnValueOnce(workspaceMore.promise)
+      .mockReturnValueOnce(allInitial.promise)
+      .mockReturnValueOnce(allMore.promise)
+      .mockResolvedValueOnce(page("workspace", 50));
+    await render();
+    await settle(() => {});
+    await settle(() => more().props.onPress());
+    expect(mock.list).toHaveBeenLastCalledWith({
+      workspaceId: "workspace-B",
+      scope: "workspace",
+      query: "",
+      limit: 100,
+    });
+    await settle(() => workspaceMore.resolve(page("workspace", 100)));
+    await settle(() => scopeButton("all").props.onPress());
+    expect(mock.list).toHaveBeenLastCalledWith({
+      workspaceId: "workspace-B",
+      scope: "all",
+      query: "",
+      limit: 50,
+    });
+    expect(rendered()).not.toContain("workspace task 99");
+    await settle(() => allInitial.resolve(page("all", 50)));
+    await settle(() => more().props.onPress());
+    expect(mock.list).toHaveBeenLastCalledWith({
+      workspaceId: "workspace-B",
+      scope: "all",
+      query: "",
+      limit: 100,
+    });
+    await settle(() => allMore.resolve(page("all", 100)));
+    await settle(() => scopeButton("workspace").props.onPress());
+    expect(rendered()).toContain("显示 50 条会话");
+    expect(rendered()).not.toContain("workspace task 99");
+    expect(scopeButton("workspace").props.accessibilityState.selected).toBe(true);
+    expect(mock.list).toHaveBeenCalledTimes(4);
+    await settle(() => refresh().props.onPress());
+    expect(mock.list).toHaveBeenLastCalledWith({
+      workspaceId: "workspace-B",
+      scope: "workspace",
+      query: "",
+      limit: 50,
+      refresh: true,
+    });
+  });
+
+  it.each([
+    ["workspace", { ...props, workspaceId: "workspace-C" }],
+    ["host", { ...props, host: { ...props.host, id: "host-2", label: "Other host" } }],
+  ])(
+    "resets scope, search, pagination and success state after switching %s",
+    async (_target, nextProps) => {
+      mock.list.mockImplementation(({ limit }) =>
+        Promise.resolve(
+          response(Array.from({ length: limit }, (_, i) => entry(`saved-${i}`, `Saved task ${i}`))),
+        ),
+      );
+      mock.import.mockResolvedValue({
+        agentId: "imported-agent",
+        workspaceId: "workspace-B",
+        cwd: "/workspace/B",
+      });
+      await render();
+      await settle(() => {});
+      await settle(() => scopeButton("all").props.onPress());
+      await settle(() => input().props.onChangeText("Saved"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      await settle(() => {});
+      await settle(() => more().props.onPress());
+      expect(mock.list).toHaveBeenLastCalledWith({
+        workspaceId: "workspace-B",
+        scope: "all",
+        query: "Saved",
+        limit: 100,
+      });
+      await settle(() =>
+        tree.root
+          .findByProps({ accessibilityLabel: "将Saved task 0导入当前工作区" })
+          .props.onPress(),
+      );
+      await settle(() => {});
+      expect(rendered()).toContain("已将");
+      await act(async () =>
+        tree.update(
+          <QueryClientProvider client={cache}>
+            <WorkspaceImportPanel {...(nextProps as PluginWorkspacePanelProps)} />
+          </QueryClientProvider>,
+        ),
+      );
+      await settle(() => {});
+      expect(mock.list).toHaveBeenLastCalledWith({
+        workspaceId: nextProps.workspaceId,
+        scope: "workspace",
+        query: "",
+        limit: 50,
+      });
+      expect(input().props.value).toBe("");
+      expect(mock.inputMounts).toBe(2);
+      expect(scopeButton("workspace").props.accessibilityState.selected).toBe(true);
+      expect(scopeButton("all").props.accessibilityState.selected).toBe(false);
+      expect(rendered()).not.toContain("已将");
+      expect(rendered()).toContain("显示 50 条会话");
+    },
+  );
+
   it("updates text, icons, fields, and backgrounds during live theme changes", async () => {
     mock.list.mockResolvedValue(response());
     await render();
@@ -166,6 +365,7 @@ describe("workspace import panel interactions", () => {
     });
     expect(mock.list).toHaveBeenLastCalledWith({
       workspaceId: "workspace-B",
+      scope: "workspace",
       query: "Beta",
       limit: 50,
     });
@@ -197,6 +397,13 @@ describe("workspace import panel interactions", () => {
     });
     expect(mock.list).toHaveBeenCalledTimes(2);
     expect(refresh().props.accessibilityState.busy).toBe(true);
+    expect(mock.list).toHaveBeenLastCalledWith({
+      workspaceId: "workspace-B",
+      scope: "workspace",
+      query: "",
+      limit: 50,
+      refresh: true,
+    });
     expect(rendered()).toContain("刷新中");
     expect(rendered()).toContain("Alpha task");
     await settle(() => next.resolve(response([entry("fresh", "A fresh conversation")])));

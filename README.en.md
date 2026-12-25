@@ -13,8 +13,20 @@ screenshot and contains no account or conversation data.
 
 ## Documentation and community
 
-- [Documentation](#usage)
+- [Documentation](#use)
 - [Feedback](https://github.com/tenlee2012/paseo-trae-queue-status/issues)
+
+## Historical attachments
+
+Plugin `0.8.8` restores images, uploaded files, text context, and PR/Issue/Review attachments
+when reopening a conversation. Mixed and attachment-only messages retain their order, timestamps,
+and native turns. Images load from the original session records and blobs, including archived sessions,
+with proportional previews, enlargement, and retry. Keep the original session and image files.
+
+Uploaded files show their filename, MIME type, size, and original daemon path. Text and structured
+attachments expand to show their content and source links. Videos, audio, and PDFs are restored as
+ordinary files. Video uploads pass a file path to the agent; this change does not add a video player
+or native video input to the model. Live messages continue through the existing send and display path.
 
 ## Requirements
 
@@ -79,6 +91,14 @@ ordinary tool display. Restoring a parent rebuilds the child list and reads fina
 linked local child rollouts. The current CLI does not replay full child transcripts. Unconfirmed
 historical completion states appear stopped. Reads respect `TRAE_HOME` and `TRAECLI_HOME`.
 
+When a native child sends its parent a Paseo `send_agent_prompt`, the plugin links the successful
+receipt's message ID to the actual worker and shows its name and role. Messages start with a
+two-line preview and expand to show the complete text. Source lookup follows the visible session
+usage pill and refreshes every five seconds, reading only the selected native session and linked,
+parent-verified children. Unresolved messages retain their original display. This corrects
+presentation without changing delivery or the underlying MCP caller identity. Child IDs remain
+stable across parent restores; duplicate records created before this fix are retained.
+
 ## Use
 
 1. Create a new Agent in Paseo.
@@ -109,14 +129,19 @@ sessions retain their native context selection. This control is available in the
 not the new-Agent form.
 During session creation or restoration, a saved Max setting falls back to Standard if the selected
 model's native variants do not support Max. This prevents inherited settings from blocking an
-immediate first message to a model without Max support. The fallback applies only during startup and preserves
+immediate first message on models without Max context. The fallback applies only during startup and preserves
 Max when the current native session supports it.
 
 The plugin provides its own `paseo_questions / AskUserQuestion` tool. It shows the same question
 card used by Codex in **Default, Full Access, and Plan** modes. Choose an option, select multiple
 options, or enter a custom answer under Other. Submitting returns answers to the waiting TRAE
 tool; dismissing the card or stopping the turn cancels the question. Default and Full Access
-were used with TRAE CLI `0.210.1-alpha.3`.
+were verified with TRAE CLI `0.210.1-alpha.3`.
+If the MCP wait times out or disconnects, the card stays available. A later submission sends the
+original questions and answers as a new chat message and continues the task. Submission waits for
+the current turn to finish before sending. Failed delivery keeps the card available for retry;
+a stable message ID prevents duplicate delivery. Closing the session or reloading the plugin clears
+pending questions.
 
 Each connection runs a loopback MCP service with random per-session URLs. Only the built-in
 question tool is approved once per execution through ACP; the session's permission mode is preserved.
@@ -132,14 +157,14 @@ recovery path so the model picker remains accessible. Global configuration is pr
 explicitly selected in the UI is applied after the session opens. If recovery is unavailable or fails,
 the error retains TRAE's detailed reason.
 
-Model choices, thinking levels, and context capabilities come from the current CLI's responses.
-Model names include the load reported by TRAE, for example **Example Model 🔴 214%**. Loads below
+Model names include the load reported by TRAE, for example **Model 🔴 214%**. Loads below
 100% use 🟢, 100% through 150% use 🟡, and loads above 150% use 🔴. Missing load data omits the load
-indicator; values above 100% are displayed as reported. Models with weekly quotas also show the
-remaining percentage, for example **Example Model 🟢 20% · 周剩余 40%**. These are TRAE account
-quota balances, not remaining request or token counts; unavailable balances omit their suffixes.
-Every 30 seconds the plugin reads `traecli models --json`. This read-only query creates no sessions
-or model requests. Results update session labels and model catalogs in connected clients,
+indicator; values above 100% are displayed as reported.
+Models with weekly quotas also
+show the remaining percentage, for example **Model 🟢 20% · 周剩余 40%**.
+These are TRAE account quota balances, not remaining request or token counts; unavailable balances omit their suffixes.
+Every 30 seconds the plugin reads `traecli models --json`. This read-only query creates no
+sessions or model requests. Results update session labels and model catalogs in connected clients,
 respecting TRAE's cache policy. Failed reads retain the last result without interrupting tasks.
 Menu refresh pauses when the client closes or the operating system suspends it; background load
 reads continue for existing sessions.
@@ -151,11 +176,51 @@ Command Center (⌘K / Ctrl+K). The panel shows model loads and weekly quotas fo
 account on the current daemon. Search by name or ID, filter busy models or models with weekly quotas,
 and sort by load, weekly remaining quota, name, or daily/weekly usage. Unsorted columns show muted ↑↓ arrows;
 the sorted column uses the main foreground color for a single ↑ or ↓. Click its header to toggle ascending or descending order.
+Pages without a saved sort default to weekly remaining quota in descending order.
+
 Usage sorting compares exact token counts; missing loads and quotas stay last in both directions.
 Scroll horizontally on narrow screens. Each tab saves its search, filters, and sorting
 independently and restores them after an app reload.
 
-Click **问题反馈** (Feedback) at the top of the panel to open GitHub Issues for questions and suggestions.
+The page has a header toolbar card, four overview cards, and a list card with tabs, search, period
+selection, and expandable accounting notes. Overview cards show today's tokens and cached share,
+today's estimated cost and weekly cost, the model load distribution, and update times with the
+statistics time zone. They use two columns on desktop and one on compact screens. Model counts refer
+to the returned catalog, and missing loads stay unknown. Load and quota meters retain their actual values even above 100% load.
+Names of models with no weekly usage are muted. Token totals and costs are displayed separately,
+with a cache/new-token composition bar and the complete breakdown available in hints and accessible
+labels. Colors follow Paseo's light and dark themes; narrow screens retain horizontal scrolling.
+
+Click **问题反馈** (Feedback) at the top of the panel to open GitHub Issues for questions and feedback.
+
+The **Token 消耗明细** tab lists session usage for **Today, Yesterday, or This week**.
+Each row shows the session topic, a native session ID copyable on click, the model, the working
+directory at request time, and the formatted token total. Child sessions carry a `subagent` label
+and appear below their actual parent, with indentation and connector lines based on native parent session IDs.
+Usage is grouped by session, model, and working directory; returning to the same model and directory
+adds to the existing row. Details default to descending period token totals. Click the **Token总量**
+or **响应时间** header to sort in either direction, using the same indicators and selected style as
+the model table. Time sorting uses the last response in the selected period; missing times stay last.
+Session groups use totals or latest response times including their descendants. Each group shows the
+parent's model and directory rows first, followed by sorted child groups. Group ordering does not count
+any usage twice. Details and model sort settings are saved independently; changing periods reuses the
+selected column and direction. Each row also
+shows a response time range (first to last response in the statistics time zone) and response count. Counts
+use deduplicated model usage records, including valid legacy cumulative deltas, and do not count
+repeated status updates or archive copies again. The panel also shows a period
+total, time zone, and update timestamp. Topics come from the native session list; missing topics or
+directories are shown as unavailable. Yesterday runs from the previous local midnight to today's
+midnight, including Sunday when viewed on Monday. Today's and this week's boundaries and token
+accounting follow the rules below. Narrow screens scroll horizontally. Details share the model
+usage scanner and its 30-second cache, and stop polling when the tab is hidden or the page closes.
+Details can be searched by the complete topic, model, session ID, or directory, with search settings
+independent of the model list. Tab badges count unique sessions in the selected period; the details
+summary shows the period total and distinct primary-session and subagent counts. Search only filters
+rows, leaving the overview and full-period share denominator unchanged. If a parent is absent from
+the period or search results, its child appears separately with the `subagent` label and no connector
+to an unrelated session. Topics are limited to two lines; monospaced IDs and directories retain full
+content hints, and clicking a directory copies its complete path. Each row also shows its share of
+the selected-period total as a percentage and bar, alongside the response range and count.
 
 Each model also shows today's and this week's token usage: input plus output, including cached
 input. Reasoning tokens are already part of output and are not added again. Standard and Max
@@ -186,13 +251,20 @@ not live model metrics or queue history.
 
 Open **导入 TraeX 会话** from the destination workspace's panels or Explorer, or search
 for **导入 TraeX 会话到当前工作区** in Command Center (⌘K / Ctrl+K). The panel shows the destination
-workspace and directory. Search saved TRAE CLI conversations on the daemon machine from any
-original directory, then choose **导入到此工作区** to import and open one.
+workspace and directory. The default **当前工作区** scope lists saved conversations whose original
+directory matches the current workspace, recognizing symlink aliases. Switch to **全部会话** to
+search saved TRAE CLI conversations on the daemon machine from any original directory, then choose
+**导入到此工作区** to import and open one. Switching workspaces or hosts restores the current-workspace scope.
 
 Search immediately filters loaded conversations and queries further matches after
 typing pauses. The input keeps focus and matching results stay visible with an inline progress
 indicator. Refresh shows its progress and the last update time; failed refreshes keep the previous
 list available for retry.
+
+Searches across keywords and workspaces share a 15-second native session catalog cache,
+loading further pages only when needed. Unchanged files reuse their prompt previews.
+Manual refresh in the plugin panel reloads the catalog; open conversations are still checked
+on every list and import. The cache stays in memory and does not modify session files.
 
 The plugin hides conversations already open in any Paseo workspace by their native
 session ID. The backend also rejects stale selections and concurrent imports. Close the existing
@@ -225,6 +297,9 @@ still holds its writer lock, then retry the import.
 
 ### Queue status
 
+In Paseo 0.20.3, a live queue pill appears in the toolbar just above the composer, alongside session
+usage. It stays visible when the chat scrolls and clears when the queue ends or the session closes.
+
 When the backend queues the model request, the timeline shows one updating card such as:
 
 ```text
@@ -232,8 +307,11 @@ Too many current requests. Your queue position is 79. Please wait for a while.
 ```
 
 Later position updates replace that row in place. Repeated identical updates are discarded. When
-the backend reports that queueing has ended, the same row changes to the terminal queue state. If a
-request does not enter the backend queue, no queue card is shown.
+the backend reports that queueing has ended, the same row changes to the terminal queue state.
+Stopping, completing, or failing a turn also closes its active queue card, and later turns use
+separate cards. Late updates carrying an earlier turn's `turn_id` are discarded; notifications
+without a turn ID belong to the current active turn. If a request does not enter the backend queue,
+no queue card is shown.
 
 ### Send another message without interrupting
 
@@ -245,7 +323,19 @@ The plugin advertises `prompt.steer` only when TRAE CLI reports steering support
 initialization. Older TRAE CLI versions keep the provider usable for normal prompts but do not
 offer active-turn steering.
 
+### A canceled turn remains running
+
+If the original prompt has not settled two seconds after stopping or replacing a turn, the plugin
+closes and reloads the same native session, restores acknowledged model and permission settings,
+and then admits subsequent messages. Internal loading does not duplicate history or replay a
+previously sent prompt. Long-running turns and final text alone do not trigger recovery. If closing
+or restoring fails, the plugin terminates the failed connection and reports an error; reload the
+session to continue. Diagnostic logs contain session IDs and recovery stages, not message content.
+
 ### Per-turn token usage
+
+Starting with Paseo 0.17.2, compatible hosts also show TRAE token and estimated cost data in the
+completed turn's native stats and session totals in the context-window details.
 
 Starting with `0.5.0`, each completed TraeX turn adds a compact usage row below the reply,
 showing `本轮:`, the brain and tool icons with `N calls`, then the token icon and compact total.
@@ -253,7 +343,7 @@ The total has a themed dotted underline to indicate interaction. Hover over or k
 output, reasoning, and total tokens. Only the token group opens this detail view; activity counts
 stay directly visible. Moving onto the tooltip keeps it open for reading or selecting numbers.
 Touch clients can tap the same trigger for a detail dialog. The desktop tooltip escapes scroll
-clipping, avoids viewport edges, and closes on Escape, scrolling, or resizing.
+clipping, avoids viewport edges, and closes on outside clicks, Escape, scrolling, resizing, or window blur.
 Input, output, and reasoning percentages use total tokens; cache percentages use input tokens.
 Percentages use raw counts with one decimal place; a zero denominator shows an em dash.
 The row stays on one line and scrolls horizontally on narrow screens. Missing cache creation or
@@ -276,6 +366,11 @@ are left intact.
 One turn includes every model request
 in the current native session until completion, failure, or cancellation, including generation
 after tool calls. Steering messages stay in the same turn. Separate subagent sessions are excluded.
+Follow-ups triggered by background task notifications appear as separate turns, keeping each final
+answer outside later tool groups. Usage and screenshots retain their corresponding native turn;
+history replay restores the same boundaries.
+Streaming content retains its native turn even when local message records arrive later. Native
+start and completion records establish the boundary without requiring extra final-answer markers.
 
 Total tokens are input plus output. Input includes history, system instructions, tool results,
 and cached input; cache creation is also part of input, and reasoning tokens are already included
@@ -286,8 +381,35 @@ and `TRAECLI_HOME`, and bypasses the model panel's 30-second usage cache.
 The row initially shows usage pending and retries delayed file writes for up to five seconds,
 updating the same row. Missing, unreadable, or unsupported records show usage unavailable rather
 than zero. Missing cache details do not hide known input/output counts. Failed and canceled turns
-show their outcome and any recorded usage. Only new turns completed while the plugin is loaded
-are counted; imported historical replies are not backfilled.
+show their outcome and any recorded usage. When a native final answer is identified, the turn
+boundary is published after usage settles or the wait expires, so later snapshots stay in that turn.
+Local token and call counts are read independently of the pricing refresh. Opening the details of
+an unavailable row retries token and cost lookup when the native turn IDs are known.
+History replay rebuilds attributed usage from local native records; unavailable traces remain unavailable.
+
+### Answer screenshots
+
+Starting with `0.7.0`, desktop and Web clients show a **截图** (Screenshot) button after the
+token total in each turn's usage row. It generates a complete PNG of that turn's final answer,
+with a preview, **复制图片** (Copy image), and **下载 PNG** (Download PNG) actions.
+The body uses Paseo's Markdown renderer, current theme, and answer width. Each side adds 24px
+of padding without changing line wrapping. The dialog fits the image up to 90% of the window
+width and 85% of its height; the preview scales proportionally, long images scroll vertically,
+and short answers do not fill the window height. Preview scaling leaves the exported PNG's
+dimensions unchanged. Successful copying changes the button label to **✅已复制** (Copied)
+until the preview is closed and reopened. Successful downloads add no status message; errors
+remain visible and can be retried.
+
+The answer is read on demand from the current agent's associated local TRAE session and explicitly
+attributed native turns, without a new model request. Turn attribution is independent of whether
+token statistics are ready. Failed, canceled, or historical rows without a source cannot be
+captured. Retry if the answer record has not been flushed or an image has failed to load.
+Images are generated on the client without sending conversation text to an additional service.
+
+The action is not available in native iOS / Android clients. Paseo's sandboxed Mermaid iframes
+cannot be captured completely by DOM image export; these answers report the limitation rather
+than export a PNG with a missing diagram. Plugin compilation and desktop / Web rendering were
+verified with Paseo `0.16.1`.
 
 ### Session lifetime tokens
 
@@ -300,7 +422,8 @@ Click the icon or count for a popover with input, cache reads, cache creation, o
 and total tokens. Input, output, and reasoning shares use the total; cache shares use input.
 Percentages show one decimal place. Cache is included in input and reasoning in output.
 Details missing from any historical request remain unavailable. Desktop uses an anchored popover;
-compact layouts use a bottom sheet.
+compact layouts use a bottom sheet. A close button is available in the top-right corner.
+Leaving the conversation or opening another usage detail view closes the previous surface.
 
 While visible, the pill and popover refresh every five seconds and query on session status changes.
 The pill, tooltip, and popover share the same compact number format. The daemon uses a separate
@@ -324,7 +447,7 @@ cached input or reasoning. Context tiers use each request's input size, not accu
 Model IDs/names match case-insensitively, `__max` uses the base model, and canonical provider prices
 take precedence over ambiguous reseller prices. Missing prices or billing details show `$—` while
 preserving token totals; an unknown request makes its combined cost unknown.
-DeepSeek-V4.1-Flash resolves to the official `deepseek-flash` API entry. DeepSeek's automatic cache
+DeepSeek's automatic cache
 creation uses the ordinary cache-miss input price when the catalog has no separate write price;
 an explicit write rate takes precedence. All rates continue to come from Models.dev.
 
@@ -369,6 +492,53 @@ or a command discoverable through `PATH`.
 
 ## Update
 
+Open this plugin's settings button under Paseo **Settings → Plugins** to edit global session
+filters and automatic updates. Optional `include` and `exclude` regular expressions match session
+titles, with case-sensitive JavaScript syntax and no enclosing `/` delimiters. An empty include
+allows every title; a nonempty include requires a match. Exclusion takes priority over inclusion.
+By default, both include and exclude are empty so all sessions remain visible.
+Saved rules take precedence; the expression can be changed or cleared.
+For example, include `^Development` to keep titles starting with that word, or exclude `Temporary|Test`
+to hide titles containing those words. Invalid expressions cannot be saved. Saving applies the
+filters to history lists and Token usage details across all workspaces on this host; the preferences
+survive plugin reloads and daemon restarts. Parents and children match their own titles independently.
+The detail page's session counts, period total and shares use the filtered sessions. Clear both
+patterns and save to show all sessions again.
+
+Git installations enable **自动更新插件版本** at the top right of **TraeX 模型状态** by default,
+checking this repository's default branch immediately and every 30 minutes. Available updates wait
+until this host's TraeX tasks are idle, including initializing tasks and permission waits. Waiting updates retry every minute;
+failed checks or installations retry after five minutes. Paseo prepares, validates and activates
+the update.
+
+The gear at the top right of **TraeX 模型状态** opens the same plugin settings as **Settings → Plugins**.
+The automatic-update switch shares its saved state across both pages. It is saved per host and
+installation, surviving page closes and restarts. An existing
+disabled preference stays disabled after plugin reloads and updates. Turning it off keeps the
+30-minute version checks and update notifications, but stops automatic installation. An installation
+already in progress can finish.
+
+Git installations and local Git directories keep a manual action available: **检查更新** when no
+update can be installed, switching to **立即更新插件** only if the repository's default branch can
+fast-forward the installed commit. A user-requested check only previews versions; manual
+installation still requires confirmation.
+
+An available update shows a green **立即更新插件** button beside the switch, with a red dot at
+the button's corner and a version notice below the toolbar.
+Clicking opens a confirmation dialog warning that updating stops all TraeX sessions on the selected
+host, including running tasks. Only **确认更新** installs the displayed revision; canceling or
+dismissing the dialog does nothing. Confirmed manual updates start immediately without waiting for
+idle tasks and leave the automatic-update preference unchanged. A failed install keeps the notice
+available for retry.
+
+Version checks and updates require repository access from the daemon. Local directory installations
+disable only the automatic-update switch: **检查更新**, **立即更新插件**, and new-version notices remain
+available. Manual updates accept only this plugin repository as the checkout's `origin`, fetch the
+confirmed commit from its default branch, fast-forward the local checkout, and reload the plugin.
+Uncommitted edits, untracked files, or diverged history block the update without overwriting local
+work. Changed dependencies are prepared in a temporary directory before changing the checkout;
+preparation failures preserve the installed revision and dependencies.
+
 Check for and install the latest revision from the repository:
 
 ```bash
@@ -381,6 +551,9 @@ agents are idle.
 ## Troubleshooting
 
 ### Provider is missing
+
+On the host's **Settings → Providers → TraeX** page, check the installation and diagnostic details
+for the TRAE CLI path, version, and ACP launch arguments used by the daemon.
 
 ```bash
 paseo plugin ls
@@ -405,15 +578,6 @@ traecli --enable headless_queue_status features list | rg headless_queue_status
 This error concerns initialization of the session permission mode, such as Auto. The plugin supports
 both legacy `modes` and a `mode` selector exposed only through `configOptions`. For the latter, it
 calls `session/set_config_option` with the declared config ID and verifies the returned permission.
-If both forms of permission metadata are absent, it confirms Workspace Edit through the native API
-before applying the user's selected mode. A native refusal remains an error.
-
-Native model configuration takes precedence; missing fields use the [capability table](server/model-capabilities.ts).
-The table covers all 25 models and 118 native variants returned by TRAE CLI `0.211.1-alpha.2` on
-`2026-10-22`, including the custom models in that catalog. It records reasoning levels and Standard/Max
-context support, and only augments models already exposed by the current account. Explicit empty
-native choices and `supportsMaxMode: false` remain authoritative. Unknown models keep their native
-configuration. Add new models to the table and captured capability tests as the CLI evolves.
 
 If the error persists, compare the TRAE CLI version, resolved executable path, and plugin revision
 on the daemon machine. Check whether `session/new` or `session/load` returns either permission

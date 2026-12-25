@@ -1,5 +1,7 @@
 import type { PaseoApi } from "@getpaseo/client";
+import type { RpcInput } from "@getpaseo/plugin";
 import { z } from "zod";
+import { listWorkspaceImports } from "../shared/workspace-import.js";
 import { createLocalImportClient, type ImportClient } from "./local-import-client.js";
 import {
   canonicalSessionCwd,
@@ -74,13 +76,14 @@ export class WorkspaceImports {
     }
   }
 
-  async list(paseo: PaseoApi, input: { workspaceId: string; query: string; limit: number }) {
+  async list(paseo: PaseoApi, input: RpcInput<typeof listWorkspaceImports>) {
     const destination = await this.destination(paseo, input.workspaceId);
     return this.run(paseo, async (client) => {
       const result = await client.fetchRecentProviderSessions({
         providers: ["traecli-queue"],
-        // Only the plugin panel imports across directories. Query the unscoped
-        // source catalog; the explicit workspace ID remains the destination.
+        // Scope selects source directories; the explicit workspace ID always
+        // owns the import destination, including when listing all sessions.
+        ...(input.scope === "workspace" ? { cwd: destination.cwd } : {}),
         query: input.query,
         // The daemon API accepts at most 200 candidates. Filter native IDs before
         // slicing the panel's page so an open card in A cannot crowd out imports.

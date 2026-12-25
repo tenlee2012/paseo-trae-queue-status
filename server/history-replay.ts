@@ -5,7 +5,9 @@ import type {
 } from "@getpaseo/plugin/server/acp";
 import { ProviderEventSchema, type ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
+import { TraeMessageIdBridge } from "./message-id-scope.js";
 import { cleanTraePrompt } from "./prompt-text.js";
+import { buildToolTimelineItem } from "./tool-call.js";
 
 const HISTORY_METHOD = "paseo/trae-history-replay";
 const chunkSchema = z.object({
@@ -66,6 +68,8 @@ interface Replay {
 export class TraeHistoryReplayBridge {
   private replay: Replay | undefined;
 
+  constructor(private readonly messageIds = new TraeMessageIdBridge()) {}
+
   outgoing(message: AcpStreamMessage): void {
     if (
       !("id" in message) ||
@@ -76,6 +80,7 @@ export class TraeHistoryReplayBridge {
       return;
     const { sessionId } = z.object({ sessionId: z.string() }).parse(message.params);
     if (this.replay) throw new Error("TRAE history load is already in progress");
+    this.messageIds.beginReplay(sessionId);
     this.replay = {
       requestId: message.id,
       sessionId,
@@ -90,7 +95,11 @@ export class TraeHistoryReplayBridge {
     if (!replay) return [message];
     if ("id" in message && !("method" in message) && message.id === replay.requestId) {
       this.replay = undefined;
-      if ("error" in message) return [message];
+      if ("error" in message) {
+        this.messageIds.abortReplay(replay.sessionId);
+        return [message];
+      }
+      this.messageIds.commitReplay(replay.sessionId);
       const notifications: AcpStreamMessage[] = [...replay.items.values()].map((item) => ({
         jsonrpc: "2.0",
         method: HISTORY_METHOD,
@@ -119,6 +128,7 @@ export class TraeHistoryReplayBridge {
     }
     replay.chunk = undefined;
     if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+      if (update.sessionUpdate === "tool_call") this.messageIds.endActive(replay.sessionId);
       const current = replay.tools.get(update.toolCallId);
       const snapshot: AcpToolCallSnapshot = {
         id: update.toolCallId,
@@ -134,7 +144,7 @@ export class TraeHistoryReplayBridge {
         locations: update.locations?.map((location) => location.path) ?? current?.locations ?? [],
       };
       replay.tools.set(snapshot.id, snapshot);
-      return this.put(replay, toolItem(snapshot));
+      return this.put(replay, buildToolTimelineItem(snapshot, update.content));
     } else if (update.sessionUpdate === "plan") {
       return this.put(replay, {
         type: "todo",
@@ -159,12 +169,23 @@ export class TraeHistoryReplayBridge {
     replay: Replay,
     update: z.infer<typeof chunkSchema>,
   ): ProviderTimelineItem | undefined {
-    if (update.content.type !== "text") return;
+    if (
+      update.content.type !== "text" &&
+      !(update.sessionUpdate === "user_message_chunk" && update.content.type === "image")
+    )
+      return;
     let id: string;
+    let scopedMessageId: string | undefined;
     if (update.messageId) {
-      id = JSON.stringify([update.sessionUpdate, update.messageId]);
+      scopedMessageId = this.messageIds.resolveChunk(
+        replay.sessionId,
+        update.sessionUpdate,
+        update.messageId,
+      );
+      id = JSON.stringify([update.sessionUpdate, scopedMessageId]);
       replay.chunk = undefined;
     } else {
+      this.messageIds.clearChunkKind(replay.sessionId, update.sessionUpdate);
       if (replay.chunk?.type === update.sessionUpdate) id = replay.chunk.id;
       else id = `trae-history:${replay.sessionId}:${++replay.sequence}`;
       replay.chunk = { type: update.sessionUpdate, id };
@@ -179,7 +200,7 @@ export class TraeHistoryReplayBridge {
       type,
       id,
       text: text + (update.content.text ?? ""),
-      ...(update.messageId && type !== "reasoning" ? { messageId: update.messageId } : {}),
+      ...(scopedMessageId && type !== "reasoning" ? { messageId: scopedMessageId } : {}),
     });
   }
 
@@ -219,32 +240,3 @@ export const historyReplayTransformer: AcpTransformer = {
     return { type: "timeline", item: event.item };
   },
 };
-
-function toolItem(
-  snapshot: AcpToolCallSnapshot,
-): Extract<ProviderTimelineItem, { type: "tool_call" }> {
-  const input = snapshot.input;
-  const fields = typeof input === "object" && input !== null && !Array.isArray(input) ? input : {};
-  const isEdit = snapshot.kind === "edit" || snapshot.name?.toLowerCase().includes("edit") === true;
-  const detail = isEdit
-    ? {
-        type: "edit" as const,
-        filePath:
-          typeof fields.filePath === "string" ? fields.filePath : (snapshot.locations[0] ?? ""),
-        ...(typeof fields.oldString === "string" ? { oldString: fields.oldString } : {}),
-        ...(typeof fields.newString === "string" ? { newString: fields.newString } : {}),
-        ...(typeof fields.unifiedDiff === "string" ? { unifiedDiff: fields.unifiedDiff } : {}),
-      }
-    : { type: "unknown" as const, input, output: snapshot.output };
-  const base = {
-    type: "tool_call" as const,
-    id: snapshot.id,
-    callId: snapshot.id,
-    name: snapshot.name ?? snapshot.title,
-    detail,
-  };
-  if (snapshot.status === "failed")
-    return { ...base, status: "failed", error: snapshot.output ?? { message: "Tool failed" } };
-  const status = snapshot.status === "completed" ? "completed" : "running";
-  return { ...base, status, error: null };
-}

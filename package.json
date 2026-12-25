@@ -1,6 +1,6 @@
 {
   "name": "paseo-trae-queue-status",
-  "version": "0.5.3",
+  "version": "0.14.0",
   "private": true,
   "description": "Paseo provider plugin for TRAE CLI queue status, per-turn token usage, and steering.",
   "license": "Apache-2.0",
@@ -30,7 +30,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@getpaseo/client": "0.13.0"
+    "@getpaseo/client": "0.13.0",
+    "html-to-image": "1.11.13",
+    "image-size": "2.1.0"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.13.0",
@@ -39,6 +41,7 @@
     "@types/node": "^20.19.0",
     "@types/react": "~19.2.0",
     "@types/react-test-renderer": "19.1.0",
+    "esbuild": "0.25.12",
     "oxfmt": "0.46.0",
     "oxlint": "1.61.0",
     "react": "19.1.0",

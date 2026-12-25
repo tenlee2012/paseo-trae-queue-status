@@ -5,7 +5,7 @@ import type {
   PluginComposerPillContribution,
 } from "@getpaseo/plugin/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import type { ReactNode } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { Pressable, Text, View } from "react-native";
@@ -13,20 +13,30 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { contributeSessionUsage, SessionUsageIcon, SessionUsagePopover } from "./session-usage.js";
 import { darkTheme, lightTheme, styleOf } from "./__tests__/themes.js";
 import { emptySessionUsage, type SessionUsageSnapshot } from "../shared/session-usage.js";
+import { claimUsagePopover } from "./usage-popover.js";
 
 const mock = vi.hoisted(() => {
   // React Query disables interval observers in SSR. These components run inside
   // the app; provide its client environment before Query's modules initialize.
   vi.stubGlobal("window", {});
-  return { query: vi.fn(), status: "idle" };
+  return {
+    query: vi.fn(),
+    status: "idle",
+    observeDismissal: vi.fn(),
+    stopObserving: vi.fn(),
+  };
 });
 vi.mock("@getpaseo/plugin/client", () => ({
   useRpc: () => mock.query,
   useAgent: (_id: string, select: (agent: { status: string }) => unknown) =>
     select({ status: mock.status }),
 }));
-vi.mock("@getpaseo/plugin/client/ui", () => ({ Icon: "Icon" }));
+vi.mock("@getpaseo/plugin/client/ui", () => ({
+  Icon: "Icon",
+  ScrollView: "ScrollView",
+}));
 vi.mock("react-native", () => ({ View: "View", Text: "Text", Pressable: "Pressable" }));
+vi.mock("./web.js", () => ({ observeWebDismissal: mock.observeDismissal }));
 
 const usage = (tokens: number | null, details: Partial<SessionUsageSnapshot> = {}) => ({
   ...emptySessionUsage,
@@ -43,6 +53,8 @@ beforeEach(() => {
   vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
   mock.query.mockReset().mockResolvedValue(usage(100));
   mock.status = "idle";
+  mock.observeDismissal.mockReset().mockReturnValue(mock.stopObserving);
+  mock.stopObserving.mockReset();
   cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 });
 afterEach(async () => {
@@ -63,7 +75,7 @@ const agent = (id = "trae", extra = {}) =>
     persistence: { sessionId: "plugin:native-one" },
     ...extra,
   }) as unknown as PaseoAgent;
-function setup(initial: PaseoAgent[] = [agent()]) {
+function setup(initial: PaseoAgent[] = [agent()], { supportsActions = false } = {}) {
   let observer: SubscriptionObserver<PaseoAgentListResult>;
   const snapshot = (agents: PaseoAgent[], cursor: string | null = null) =>
     ({
@@ -98,6 +110,7 @@ function setup(initial: PaseoAgent[] = [agent()]) {
     paseo: { agents: { list } },
     addComposerPill,
     rpc,
+    ...(supportsActions ? { addAction: vi.fn() } : {}),
   } as unknown as PluginClientContext;
   const dispose = contributeSessionUsage(client);
   cleanups.push(dispose);
@@ -202,6 +215,7 @@ describe("session usage composer registration", () => {
       ),
     );
     expect(text()).toContain("Token 总量 | 32.77K | $50.2");
+    expect(tree!.root.findAllByProps({ accessibilityRole: "link" })).toHaveLength(0);
     expect(mock.query).toHaveBeenCalledOnce();
     // Publishing label/title must not replace behavior and close the popover.
     expect(registration.update).toHaveBeenCalledOnce();
@@ -301,6 +315,48 @@ describe("session usage composer registration", () => {
     expect(f.registrations).toHaveLength(1);
     expect(f.list.mock.calls[0][0].signal.aborted).toBe(true);
   });
+
+  it("closes the session popover when its composer unmounts", async () => {
+    const f = setup();
+    await bootstrap();
+    const contribution = f.registrations[0].contribution;
+    const behavior = contribution.button.behavior;
+    if (behavior.kind !== "popover") throw new Error("Expected a native popover");
+    const host = props();
+    await mount(
+      <>
+        {icon(contribution)}
+        <behavior.Content {...host} />
+      </>,
+    );
+    await act(async () =>
+      tree!.update(
+        <QueryClientProvider client={cache}>
+          <behavior.Content {...host} />
+        </QueryClientProvider>,
+      ),
+    );
+    expect(host.close).toHaveBeenCalledOnce();
+  });
+
+  it.each(["session", "remove", "cleanup"])(
+    "closes an open popover on %s changes",
+    async (change) => {
+      const f = setup();
+      await bootstrap();
+      const behavior = f.registrations[0].contribution.button.behavior;
+      if (behavior.kind !== "popover") throw new Error("Expected a native popover");
+      const host = props();
+      await mount(<behavior.Content {...host} />);
+      await act(async () => {
+        if (change === "session")
+          f.upsert(agent("trae", { persistence: { sessionId: "new-session" } }));
+        else if (change === "remove") f.snapshot([]);
+        else f.dispose();
+      });
+      expect(host.close).toHaveBeenCalledOnce();
+    },
+  );
 });
 
 describe("visible session usage icon", () => {
@@ -380,13 +436,35 @@ describe("visible session usage icon", () => {
 });
 
 describe("session usage popover", () => {
+  it.each([false, true])("insets the content on raw host popovers, compact=%s", async (compact) => {
+    const { registrations } = setup(undefined, { supportsActions: true });
+    await bootstrap();
+    const { behavior } = registrations[0].contribution.button;
+    if (behavior.kind !== "popover") throw new Error("Expected a usage popover");
+
+    await mount(<behavior.Content {...props(compact)} />);
+
+    const scroll = tree!.root.findByType(ScrollView);
+    expect(scroll.props.style).toMatchObject({
+      width: compact ? "100%" : 344,
+      maxWidth: "100%",
+      flexShrink: 1,
+    });
+    expect(scroll.props.contentContainerStyle).toMatchObject({ padding: 12, gap: 8 });
+    expect(scroll.findAllByProps({ accessibilityLabel: "关闭会话用量明细" })).toHaveLength(1);
+    expect(text()).toContain("Token 总量");
+  });
+
   it.each([false, true])("shows formatted cost in the total, compact=%s", async (compact) => {
     mock.query.mockResolvedValue(usage(728_410, { cost: 50.2 }));
+    const sessionId = "native & session";
     await mount(
       <SessionUsagePopover
         {...props(compact)}
         agentId="trae"
-        sessionKey="native"
+        sessionKey={
+          compact ? sessionId : `plugin:${JSON.stringify({ version: 2, data: { sessionId } })}`
+        }
         publish={vi.fn()}
       />,
     );
@@ -394,6 +472,7 @@ describe("session usage popover", () => {
     expect(
       tree!.root.findAllByProps({ accessibilityLabel: "728.41K tokens | $50.2" }),
     ).toHaveLength(1);
+    expect(tree!.root.findAllByProps({ accessibilityRole: "link" })).toHaveLength(0);
   });
   const sample = usage(16370, {
     inputTokens: 16240,
@@ -458,7 +537,7 @@ describe("session usage popover", () => {
     for (const node of tree!.root.findAllByType(Text))
       expect([colors.foreground, colors.foregroundMuted]).toContain(node.props.style.color);
     expect(tree!.root.findAllByProps({ accessibilityLabel: "16.37K tokens | $—" })).toHaveLength(1);
-    expect(tree!.root.findAllByType(Pressable)).toHaveLength(0);
+    expect(tree!.root.findAllByType(Pressable)).toHaveLength(1);
   });
 
   it("retains known totals when optional details were not reported", async () => {
@@ -514,13 +593,68 @@ describe("session usage popover", () => {
     mock.query.mockRejectedValue(new Error("offline"));
     await mount(content());
     expect(text()).toContain("Token 总量 | 未提供");
-    const retry = tree!.root.findByType(Pressable);
+    const retry = tree!.root
+      .findAllByType(Pressable)
+      .find((node) => !node.props.accessibilityLabel)!;
     mock.query.mockResolvedValue(sample);
     await act(async () => {
       retry.props.onPress();
       await vi.advanceTimersByTimeAsync(1);
     });
     expect(text()).toContain("Token 总量 | 16.37K");
-    expect(tree!.root.findAllByType(Pressable)).toHaveLength(0);
+    expect(tree!.root.findAllByType(Pressable)).toHaveLength(1);
+  });
+
+  it("provides an explicit close button and releases dismissal listeners", async () => {
+    const host = props();
+    await mount(
+      <SessionUsagePopover {...host} agentId="trae" sessionKey="native" publish={publish} />,
+    );
+    await act(async () =>
+      tree!.root.findByProps({ accessibilityLabel: "关闭会话用量明细" }).props.onPress(),
+    );
+    expect(host.close).toHaveBeenCalledOnce();
+    await act(async () => tree!.unmount());
+    tree = undefined;
+    expect(mock.stopObserving).toHaveBeenCalledOnce();
+  });
+
+  it("uses the latest host close handler for Escape and window blur after a refresh", async () => {
+    const host = props();
+    const latestClose = vi.fn();
+    await mount(
+      <SessionUsagePopover {...host} agentId="trae" sessionKey="native" publish={publish} />,
+    );
+    await act(async () =>
+      tree!.update(
+        <QueryClientProvider client={cache}>
+          <SessionUsagePopover
+            {...host}
+            close={latestClose}
+            agentId="trae"
+            sessionKey="native"
+            publish={publish}
+          />
+        </QueryClientProvider>,
+      ),
+    );
+    mock.observeDismissal.mock.calls[0][0]();
+    expect(latestClose).toHaveBeenCalledOnce();
+    expect(host.close).not.toHaveBeenCalled();
+    expect(mock.observeDismissal).toHaveBeenCalledOnce();
+  });
+
+  it("dismisses a previous usage surface when another opens", async () => {
+    const previous = vi.fn();
+    const releasePrevious = claimUsagePopover(previous);
+    const host = props();
+    await mount(
+      <SessionUsagePopover {...host} agentId="trae" sessionKey="native" publish={publish} />,
+    );
+    expect(previous).toHaveBeenCalledOnce();
+    releasePrevious();
+    const releaseNext = claimUsagePopover(vi.fn());
+    expect(host.close).toHaveBeenCalledOnce();
+    releaseNext();
   });
 });

@@ -7,16 +7,13 @@ const loadMetadataSchema = z.object({
   }),
 });
 
-const quotaMetadataSchema = z.object({
-  trae: z.object({
-    weeklyQuota: z.object({
-      applies: z.literal(true),
-      isDepleted: z.boolean().optional(),
-      remainingPercent: z.number().min(0).max(100).optional(),
-      usedPercent: z.number().min(0).max(100).optional(),
-    }),
-  }),
+const quotaSchema = z.object({
+  applies: z.literal(true),
+  isDepleted: z.boolean().optional(),
+  remainingPercent: z.number().min(0).max(100).optional(),
+  usedPercent: z.number().min(0).max(100).optional(),
 });
+const weeklyQuotaMetadataSchema = z.object({ trae: z.object({ weeklyQuota: quotaSchema }) });
 
 export function modelStatusLabel(name: string, metadata: unknown): string {
   const status = parseModelStatus(name, name, metadata);
@@ -31,31 +28,25 @@ export function modelStatusLabel(name: string, metadata: unknown): string {
   return label;
 }
 
-export function parseModelStatus(
-  id: string,
-  name: string,
-  metadata: unknown,
-): ModelStatus {
+export function parseModelStatus(id: string, name: string, metadata: unknown): ModelStatus {
   const load = loadMetadataSchema.safeParse(metadata);
-  const parsed = quotaMetadataSchema.safeParse(metadata);
+  const weekly = weeklyQuotaMetadataSchema.safeParse(metadata);
   return {
     id,
     name,
     loadPercent: load.success ? load.data.trae.load.percent : null,
-    weeklyQuotaApplies: parsed.success,
-    weeklyQuotaRemainingPercent: parsed.success
-      ? quotaRemaining(parsed.data.trae.weeklyQuota)
+    weeklyQuotaApplies: weekly.success,
+    weeklyQuotaRemainingPercent: weekly.success
+      ? quotaRemaining(weekly.data.trae.weeklyQuota)
       : null,
   };
 }
 
-function quotaRemaining(
-  quota: z.output<typeof quotaMetadataSchema>["trae"]["weeklyQuota"],
-): number | null {
+function quotaRemaining(quota: z.output<typeof quotaSchema>): number | null {
   let remaining = quota.remainingPercent;
   if (quota.isDepleted) remaining = 0;
   else if (remaining === undefined && quota.usedPercent !== undefined) {
-    remaining = Math.round((100 - quota.usedPercent) * 100) / 100;
+    remaining = Math.round(Math.max(0, 100 - quota.usedPercent) * 100) / 100;
   }
   return remaining ?? null;
 }

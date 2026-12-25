@@ -10,17 +10,21 @@ import type {
   ProviderSessionSummary,
 } from "@getpaseo/plugin/server/provider";
 import { TraeQuestions, type TraeQuestionEvents } from "./questions.js";
-import { TraeContextModeBridge } from "./context-mode.js";
+import type { ModelBackendVariants } from "./model-load-refresh.js";
+import { TraeContextModeBridge, type ModelCatalogSnapshot } from "./context-mode.js";
 import { COLLABORATION_MODE_ID, TraePlanModeBridge } from "./plan-mode.js";
 import { TraePermissionModeBridge } from "./permission-mode.js";
 import { TraeHistoryReplayBridge } from "./history-replay.js";
+import { TraeMessageIdBridge } from "./message-id-scope.js";
 import { toQueueStatusVendorNotification } from "./queue-status.js";
 import { createTraeCliCommand } from "./traecli-command.js";
-import { listTraeSessions } from "./session-list.js";
+import { TraeSessionCatalog } from "./session-list.js";
 import { withStartupModelRecovery, type ManagedAcpConnection } from "./acp-model-recovery.js";
 import { TraeQuestionToolApproval } from "./question-tool-approval.js";
+import { TraePromptRecovery } from "./acp-prompt-recovery.js";
+import { withTraeSystemPrompt } from "./system-prompt.js";
 
-const DEFAULT_TRAECLI_ARGS = ["acp", "serve", "--enable", "headless_queue_status"];
+export const defaultTraeAcpArgs = ["acp", "serve", "--enable", "headless_queue_status"];
 const STEERING_METHOD = "_session/steering";
 const INTERNAL_REQUEST_TIMEOUT_MS = 10_000;
 
@@ -30,6 +34,12 @@ export interface TraeAcpLaunchOptions {
   env?: NodeJS.ProcessEnv;
 }
 
+export interface TraeAcpPromptEvent {
+  sessionId: string;
+  requestId: string;
+  state: "started" | "settled";
+}
+
 interface ProcessConnectorOptions {
   command: string;
   args: string[];
@@ -37,12 +47,16 @@ interface ProcessConnectorOptions {
   onExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
   onNativeSession?: (sessionId: string) => void;
   onModelCatalog?: (models: readonly ProviderModel[]) => void;
+  onCatalogSnapshot?: (snapshot: ModelCatalogSnapshot) => void;
+  latestCatalog?: () => ModelCatalogSnapshot | undefined;
   onSteeringSupport?: (supported: boolean) => void;
   onClose?: () => void;
   onSubagentMessage?: (message: AcpStreamMessage) => boolean;
+  onPrompt?: (event: TraeAcpPromptEvent) => void;
   questionEvents?: TraeQuestionEvents;
   deferInitialCommandsUntilBound?: boolean;
   fallbackModel?: (unavailableModel: string) => Promise<string | undefined>;
+  modelVariants?: (modelId: string) => ModelBackendVariants | undefined;
 }
 
 interface PendingRequest {
@@ -75,6 +89,9 @@ export function createTraeAcpSteeringRegistry(
   command: () => string = createTraeCliCommand(launch),
   fallbackModel?: ProcessConnectorOptions["fallbackModel"],
   onSubagentMessage?: ProcessConnectorOptions["onSubagentMessage"],
+  sessionCatalog = new TraeSessionCatalog(launch.env),
+  onPrompt?: (event: TraeAcpPromptEvent) => void,
+  modelVariants?: ProcessConnectorOptions["modelVariants"],
 ): TraeAcpSteeringRegistry {
   const nativeConnections = new Map<string, ManagedAcpConnection>();
   const boundaryConnections = new Map<
@@ -86,16 +103,20 @@ export function createTraeAcpSteeringRegistry(
   let disposed = false;
   let steeringSupported = false;
   let modelCatalog: readonly ProviderModel[] = [];
+  let latestCatalog: ModelCatalogSnapshot | undefined;
 
   const connector: AcpConnector = () => {
     let managed!: ManagedAcpConnection;
     managed = createManagedProcessAcpConnection({
       command: command(),
-      args: launch.args ?? DEFAULT_TRAECLI_ARGS,
+      args: launch.args ?? defaultTraeAcpArgs,
       env: launch.env ?? process.env,
       deferInitialCommandsUntilBound: true,
       fallbackModel,
+      modelVariants,
+      latestCatalog: () => latestCatalog,
       onSubagentMessage,
+      onPrompt,
       questionEvents: {
         question(nativeSessionId, request) {
           for (const [sessionId, binding] of boundaryConnections) {
@@ -119,6 +140,9 @@ export function createTraeAcpSteeringRegistry(
       },
       onModelCatalog(models) {
         modelCatalog = models;
+      },
+      onCatalogSnapshot(snapshot) {
+        latestCatalog = snapshot;
       },
       onSteeringSupport(supported) {
         steeringSupported ||= supported;
@@ -150,22 +174,34 @@ export function createTraeAcpSteeringRegistry(
     connector,
     async listSessions(input) {
       if (disposed) throw new Error("TRAE provider connection is closed");
-      const connection = createManagedProcessAcpConnection({
-        command: command(),
-        args: launch.args ?? DEFAULT_TRAECLI_ARGS,
-        env: launch.env ?? process.env,
-      });
-      listings.add(connection.stream);
+      let connection: ManagedAcpConnection | undefined;
+      let ready: Promise<unknown> | undefined;
       try {
-        await connection.request("initialize", {
-          protocolVersion: 1,
-          clientInfo: { name: "paseo", version: "1" },
-          clientCapabilities: {},
-        });
-        return await listTraeSessions(connection.request, input, launch.env);
+        return await sessionCatalog.list(async (method, params) => {
+          if (disposed) throw new Error("TRAE provider connection is closed");
+          // Cached pages need no process. Start one only when a query reaches a
+          // missing page, and keep its initialization for the rest of this scan.
+          if (!connection) {
+            connection = createManagedProcessAcpConnection({
+              command: command(),
+              args: launch.args ?? defaultTraeAcpArgs,
+              env: launch.env ?? process.env,
+            });
+            listings.add(connection.stream);
+            ready = connection.request("initialize", {
+              protocolVersion: 1,
+              clientInfo: { name: "paseo", version: "1" },
+              clientCapabilities: {},
+            });
+          }
+          await ready;
+          return connection.request(method, params);
+        }, input);
       } finally {
-        listings.delete(connection.stream);
-        await connection.stream.readable.cancel();
+        if (connection) {
+          listings.delete(connection.stream);
+          await connection.stream.readable.cancel();
+        }
       }
     },
     async dispose() {
@@ -204,7 +240,9 @@ export function createProcessAcpConnector(options: ProcessConnectorOptions): Acp
   return createManagedProcessAcpConnection(options).stream;
 }
 
-function createManagedProcessAcpConnection(options: ProcessConnectorOptions): ManagedAcpConnection {
+export function createManagedProcessAcpConnection(
+  options: ProcessConnectorOptions,
+): ManagedAcpConnection {
   if (
     !options.fallbackModel ||
     options.args.some((arg) => /^(?:model\s*=|-m$|--model(?:=|$))/.test(arg))
@@ -234,15 +272,21 @@ function createSingleProcessAcpConnection(options: ProcessConnectorOptions): Man
   child.stderr.resume();
 
   // Only SDK-managed sessions have a bind callback that ends initial config.
-  const contextMode = new TraeContextModeBridge(options.deferInitialCommandsUntilBound === true);
+  const contextMode = new TraeContextModeBridge(
+    options.deferInitialCommandsUntilBound === true,
+    options.modelVariants,
+    options.latestCatalog,
+  );
   const questionEvents = options.questionEvents ?? { question() {}, resolved() {} };
   const questions = new TraeQuestions((message) => enqueueWrite(message, false), questionEvents);
   const planMode = new TraePlanModeBridge();
   const permissionMode = new TraePermissionModeBridge();
-  const historyReplay = new TraeHistoryReplayBridge();
+  const messageIds = new TraeMessageIdBridge();
+  const historyReplay = new TraeHistoryReplayBridge(messageIds);
   const questionApproval = new TraeQuestionToolApproval();
   let output: ReadableStreamDefaultController<AcpStreamMessage>;
   const baseRequests = new Map<string, string>();
+  const nativePrompts = new Map<string, string>();
   const loadingSessions = new Map<string, string>();
   const pendingRequests = new Map<string, PendingRequest>();
   let stdoutBuffer = "";
@@ -258,10 +302,20 @@ function createSingleProcessAcpConnection(options: ProcessConnectorOptions): Man
   let initialCommandsSent = false;
   let sessionBound = false;
   let commandsTimer: ReturnType<typeof setTimeout> | undefined;
+  const promptRecovery = new TraePromptRecovery({
+    request: (method, params, timeoutMs) => requestNative(method, params, timeoutMs, false),
+    fail(error) {
+      if (!readableActive) return;
+      readableActive = false;
+      output.error(error);
+      void shutdown(false);
+    },
+  });
 
   const shutdown = (graceful: boolean): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
     expectedShutdown = true;
+    promptRecovery.close();
     if (commandsTimer) clearTimeout(commandsTimer);
     initialCommands = undefined;
     questions.close();
@@ -273,8 +327,11 @@ function createSingleProcessAcpConnection(options: ProcessConnectorOptions): Man
   const enqueueWrite = async (
     message: AcpStreamMessage,
     observeBaseRequest = true,
+    observeRecovery = observeBaseRequest,
   ): Promise<void> => {
+    message = withTraeSystemPrompt(message);
     if (observeBaseRequest) {
+      await promptRecovery.beforeWrite(message);
       historyReplay.outgoing(message);
       questionApproval.outgoing(message);
       if (
@@ -310,7 +367,24 @@ function createSingleProcessAcpConnection(options: ProcessConnectorOptions): Man
     const nativeMessage = observeBaseRequest
       ? permissionMode.outgoing(outgoing.message)
       : outgoing.message;
-    const operation = writeLane.then(() => writeMessage(child, nativeMessage));
+    if (observeRecovery) promptRecovery.outgoing(nativeMessage);
+    const operation = writeLane.then(() => {
+      if (
+        "method" in nativeMessage &&
+        nativeMessage.method === "session/prompt" &&
+        "id" in nativeMessage &&
+        nativeMessage.id !== null
+      ) {
+        const sessionId = asRecord(nativeMessage.params)?.sessionId;
+        if (typeof sessionId === "string") {
+          const requestId = requestKey(nativeMessage.id);
+          messageIds.outgoing(nativeMessage);
+          nativePrompts.set(requestId, sessionId);
+          options.onPrompt?.({ sessionId, requestId, state: "started" });
+        }
+      }
+      return writeMessage(child, nativeMessage);
+    });
     writeLane = operation.catch(() => undefined);
     return operation;
   };
@@ -333,12 +407,14 @@ function createSingleProcessAcpConnection(options: ProcessConnectorOptions): Man
         }
       });
       child.once("error", (error) => {
+        promptRecovery.close();
         rejectPendingRequests(error);
         if (!readableActive) return;
         readableActive = false;
         controller.error(error);
       });
       child.once("close", (code, signal) => {
+        promptRecovery.close();
         questions.close();
         options.onExit?.(code, signal);
         options.onClose?.();
@@ -412,8 +488,18 @@ function createSingleProcessAcpConnection(options: ProcessConnectorOptions): Man
         };
     }
 
+    if ("id" in message && message.id !== null && !("method" in message)) {
+      const requestId = requestKey(message.id);
+      const sessionId = nativePrompts.get(requestId);
+      if (sessionId) {
+        nativePrompts.delete(requestId);
+        options.onPrompt?.({ sessionId, requestId, state: "settled" });
+      }
+    }
+    if (promptRecovery.incoming(message)) return;
     if (options.onSubagentMessage?.(message)) return;
-    for (const incoming of historyReplay.incoming(message)) forwardMessage(incoming, controller);
+    for (const incoming of historyReplay.incoming(message))
+      forwardMessage(messageIds.incoming(incoming), controller);
   }
 
   function forwardMessage(
@@ -583,6 +669,8 @@ function createSingleProcessAcpConnection(options: ProcessConnectorOptions): Man
     }
     if (baseMethod === "session/new" || baseMethod === "session/load") {
       options.onModelCatalog?.(contextMode.modelCatalog());
+      const catalogSnapshot = contextMode.catalogSnapshot();
+      if (catalogSnapshot) options.onCatalogSnapshot?.(catalogSnapshot);
     }
     const queueStatus = toQueueStatusVendorNotification(message);
     if (queueStatus) controller.enqueue(queueStatus);
@@ -628,22 +716,29 @@ function createSingleProcessAcpConnection(options: ProcessConnectorOptions): Man
     }
   }
 
-  function requestNative(method: string, params: unknown): Promise<unknown> {
+  function requestNative(
+    method: string,
+    params: unknown,
+    timeoutMs = INTERNAL_REQUEST_TIMEOUT_MS,
+    observeRecovery = true,
+  ): Promise<unknown> {
     internalRequestSequence += 1;
     const id = `paseo-steer:${internalRequestSequence}`;
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         pendingRequests.delete(id);
         reject(new Error(`TRAE ACP request timed out: ${method}`));
-      }, INTERNAL_REQUEST_TIMEOUT_MS);
+      }, timeoutMs);
       pendingRequests.set(id, { resolve, reject, timeout });
-      void enqueueWrite({ jsonrpc: "2.0", id, method, params }, false).catch((error: unknown) => {
-        const pending = pendingRequests.get(id);
-        if (!pending) return;
-        pendingRequests.delete(id);
-        clearTimeout(pending.timeout);
-        pending.reject(toError(error));
-      });
+      void enqueueWrite({ jsonrpc: "2.0", id, method, params }, false, observeRecovery).catch(
+        (error: unknown) => {
+          const pending = pendingRequests.get(id);
+          if (!pending) return;
+          pendingRequests.delete(id);
+          clearTimeout(pending.timeout);
+          pending.reject(toError(error));
+        },
+      );
     });
   }
 
@@ -651,7 +746,10 @@ function createSingleProcessAcpConnection(options: ProcessConnectorOptions): Man
     stream: { readable, writable },
     questions,
     supportsSteering: () => steeringSupported,
-    request: requestNative,
+    async request(method, params) {
+      await promptRecovery.beforeWrite({ jsonrpc: "2.0", method, params });
+      return requestNative(method, params);
+    },
     markSessionBound() {
       sessionBound = true;
       contextMode.markSessionBound();

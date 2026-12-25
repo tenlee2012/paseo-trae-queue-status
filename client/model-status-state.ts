@@ -1,7 +1,10 @@
 import { z } from "zod";
 import type { ModelStatus } from "../shared/model-status.js";
 import type { ModelUsageSnapshot } from "../shared/model-usage.js";
+import { usageDetailPeriodSchema } from "../shared/session-usage-details.js";
 import { usageForModel } from "./model-usage.js";
+import type { SessionUsageSortKey } from "./session-usage-state.js";
+import { compareMetric, type SortDirection } from "./table-sort.js";
 
 export const modelStatusPanelStateSchema = z.object({
   query: z.string().max(200),
@@ -9,6 +12,11 @@ export const modelStatusPanelStateSchema = z.object({
   sort: z.enum(["name", "load", "quota", "today", "week"]),
   // Older tabs only stored the column. Keep their original sort direction.
   sortDirection: z.enum(["asc", "desc"]).optional(),
+  view: z.enum(["models", "usage-details"]).optional(),
+  usagePeriod: usageDetailPeriodSchema.optional(),
+  detailQuery: z.string().max(200).optional(),
+  detailSort: z.enum(["tokens", "time"]).optional(),
+  detailSortDirection: z.enum(["asc", "desc"]).optional(),
 });
 
 export type ModelStatusPanelState = z.output<typeof modelStatusPanelStateSchema>;
@@ -16,11 +24,16 @@ export type ModelStatusPanelState = z.output<typeof modelStatusPanelStateSchema>
 export const defaultModelStatusPanelState: ModelStatusPanelState = {
   query: "",
   filter: "all",
-  sort: "load",
-  sortDirection: "asc",
+  sort: "quota",
+  sortDirection: "desc",
+  view: "models",
+  usagePeriod: "today",
+  detailQuery: "",
+  detailSort: "tokens",
+  detailSortDirection: "desc",
 };
 
-export function modelSortDirection(state: ModelStatusPanelState): "asc" | "desc" {
+export function modelSortDirection(state: ModelStatusPanelState): SortDirection {
   return state.sortDirection ?? (state.sort === "name" || state.sort === "load" ? "asc" : "desc");
 }
 
@@ -40,15 +53,17 @@ export function toggleModelSort(
   };
 }
 
-function compareMetric(
-  left: number | null | undefined,
-  right: number | null | undefined,
-  direction: "asc" | "desc",
-) {
-  // Unknown values stay last in either direction, rather than becoming zero.
-  if (left == null) return right == null ? 0 : 1;
-  if (right == null) return -1;
-  return (left - right) * (direction === "asc" ? 1 : -1);
+export function toggleSessionUsageSort(
+  state: ModelStatusPanelState,
+  key: SessionUsageSortKey,
+): ModelStatusPanelState {
+  const sort = state.detailSort ?? "tokens";
+  const direction = state.detailSortDirection ?? "desc";
+  return {
+    ...state,
+    detailSort: key,
+    detailSortDirection: sort === key ? (direction === "asc" ? "desc" : "asc") : "desc",
+  };
 }
 
 export function selectModels(

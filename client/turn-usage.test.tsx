@@ -6,7 +6,7 @@ import type { ReactNode } from "react";
 import { Pressable, Text, useWindowDimensions } from "react-native";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TurnUsageData } from "../shared/turn-usage.js";
-import { TurnUsageRow as ActualTurnUsageRow } from "./turn-usage.js";
+import { TurnUsageRow as ActualTurnUsageRow } from "./turn-insights/turn-usage.js";
 import { contrast, darkTheme, lightTheme, themeCases } from "./__tests__/themes.js";
 
 const bridge = vi.hoisted(() => ({ create: vi.fn(), render: vi.fn(), dispose: vi.fn() }));
@@ -15,15 +15,21 @@ const rpc = vi.hoisted(() => {
   return { read: vi.fn() };
 });
 vi.mock("@getpaseo/plugin/client", () => ({ useRpc: () => rpc.read }));
-vi.mock("./web.js", () => ({ createWebOverlay: bridge.create }));
+vi.mock("./web.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./web.js")>()),
+  createWebOverlay: bridge.create,
+}));
 vi.mock("react-native", () => ({
+  Platform: { OS: "web" },
   View: "View",
   Text: "Text",
   Pressable: "Pressable",
+  Image: "Image",
   useWindowDimensions: vi.fn(() => ({ width: 800, height: 700, scale: 1, fontScale: 1 })),
 }));
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   Icon: "Icon",
+  Markdown: "Markdown",
   ScrollView: "ScrollView",
   Modal: Object.assign(
     ({ children, open }: { children: ReactNode; open: boolean }) => (open ? children : null),
@@ -103,7 +109,10 @@ const text = (view = tree!) =>
     .findAllByType(Text)
     .map((node) => node.props.children)
     .join(" | ");
-const trigger = () => tree!.root.findByType(Pressable);
+const trigger = () =>
+  tree!.root
+    .findAllByType(Pressable)
+    .find((node) => node.props.accessibilityLabel.startsWith("本轮 "))!;
 async function syncPopup() {
   const content = bridge.render.mock.lastCall?.[0];
   if (!content) throw new Error("Tooltip was not rendered");
@@ -132,6 +141,29 @@ const ready = (
 });
 
 describe("turn usage row", () => {
+  it("recovers persisted unavailable totals on demand for the attributed native turn", async () => {
+    const source = { sessionId: "fixture-session", turnIds: ["fixture-turn"] };
+    const { inputTokens, outputTokens, cachedInputTokens } = ready(100, 10, 50);
+    rpc.read.mockResolvedValue({ inputTokens, outputTokens, cachedInputTokens, cost: null });
+    await render({
+      state: "unavailable",
+      outcome: "completed",
+      source,
+      inputTokens: null,
+      outputTokens: null,
+      cachedInputTokens: null,
+    });
+    expect(text()).toContain("用量未提供");
+    expect(rpc.read).not.toHaveBeenCalled();
+    await hover();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(text(await syncPopup())).toContain("Token 总量 | 110 | $—");
+    expect(text()).toBe("本轮: | 110 | 截图");
+    expect(rpc.read).toHaveBeenCalledExactlyOnceWith({ agentId: "test-agent", source });
+  });
+
   it("recovers a persisted null cost when opening its tooltip without exposing it outside", async () => {
     rpc.read.mockResolvedValue({ cost: 0.1234 });
     await render({ ...ready(), cost: null });
@@ -141,7 +173,7 @@ describe("turn usage row", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(text(await syncPopup())).toContain("Token 总量 | 16.37K | $0.12");
-    expect(text()).toBe("本轮: | 16.37K");
+    expect(text()).toBe("本轮: | 16.37K | 截图");
     expect(rpc.read).toHaveBeenCalledWith({
       agentId: "test-agent",
       timestamp: Date.parse("2026-11-03T12:00:00Z"),
@@ -213,7 +245,7 @@ describe("turn usage row", () => {
 
   it.each([false, true])("keeps cost inside the details only, compact=%s", async (compact) => {
     await render({ ...ready(719_170, 9_240), cost: 50.2 }, compact);
-    expect(text()).toBe("本轮: | 728.41K");
+    expect(text()).toBe("本轮: | 728.41K | 截图");
     expect(text(await hover())).toContain("Token 总量 | 728.41K | $50.2");
     expect(trigger().props.accessibilityLabel).toContain("728.41K tokens");
     expect(trigger().props.accessibilityLabel).not.toContain("$");
@@ -296,10 +328,10 @@ describe("turn usage row", () => {
   });
 
   it.each([false, true])(
-    "keeps only the token icon and compact total in compact=%s",
+    "keeps the compact token total beside the screenshot action in compact=%s",
     async (compact) => {
       await render(ready(22204, 94, 10040), compact);
-      expect(text()).toBe("本轮: | 22.3K");
+      expect(text()).toBe("本轮: | 22.3K | 截图");
       expect(tree!.root.findByType(ScrollView).props.horizontal).toBe(true);
       for (const node of tree!.root.findAllByType(Text)) expect(node.props.numberOfLines).toBe(1);
       expect(trigger().props.accessibilityLabel).toContain("22.3K tokens");
@@ -333,7 +365,7 @@ describe("turn usage row", () => {
       outputTokens: null,
       cachedInputTokens: null,
     });
-    expect(text()).toBe(expected);
+    expect(text()).toBe(`${expected} | 截图`);
     expect(text(await hover())).toContain("输入 Token | 未提供 | —");
     expect(text(popup)).toContain("Token 总量 | 未提供");
   });
@@ -346,7 +378,7 @@ describe("turn usage row", () => {
       outputTokens: 10,
       cachedInputTokens: null,
     });
-    expect(text()).toBe("本轮: | 110 · 已停止");
+    expect(text()).toBe("本轮: | 110 · 已停止 | 截图");
     const details = text(await hover());
     expect(details).toContain("缓存读取 Token | 未提供 | —");
     expect(details).toContain("缓存创建 Token | 未提供 | —");
@@ -371,14 +403,14 @@ describe("turn usage row", () => {
     await render(ready(100, 10, 20));
     await hover();
     await act(async () => tree!.update(<TurnUsageRow {...props(ready(200, 20, 150))} />));
-    expect(text()).toBe("本轮: | 220");
+    expect(text()).toBe("本轮: | 220 | 截图");
     expect(text(await syncPopup())).toContain("缓存读取 Token | 150 | 75.0%");
     expect(bridge.create).toHaveBeenCalledTimes(1);
   });
 
   it("shows zero values and unavailable shares for zero denominators", async () => {
     await render(ready(0, 0, 0));
-    expect(text()).toBe("本轮: | 0");
+    expect(text()).toBe("本轮: | 0 | 截图");
     expect(text(await hover())).toBe(
       "输入 Token | 0 | — | 缓存读取 Token | 0 | — | 缓存创建 Token | 0 | — | 输出 Token | 0 | — | 推理 Token | 0 | — | Token 总量 | 0 | $—",
     );
@@ -392,23 +424,24 @@ describe("turn usage row", () => {
 
   it("retains the failed outcome beside known consumption", async () => {
     await render({ ...ready(), outcome: "failed" });
-    expect(text()).toBe("本轮: | 16.37K · 失败");
+    expect(text()).toBe("本轮: | 16.37K · 失败 | 截图");
   });
 
   it.each([false, true])(
     "keeps model and tool counts directly visible in compact=%s",
     async (compact) => {
       await render({ ...ready(43270, 382, 21300), modelCallCount: 2, toolCallCount: 1 }, compact);
-      expect(text()).toBe("本轮: | 2 calls | 1 calls | 43.65K");
+      expect(text()).toBe("本轮: | 2 calls | 1 calls | 43.65K | 截图");
       expect(tree!.root.findAllByType(Text).map((node) => node.props.accessibilityLabel)).toEqual([
         undefined,
         "Model 2 calls",
         "Tools 1 calls",
         undefined,
+        undefined,
       ]);
-      expect(tree!.root.findAllByType(Pressable)).toHaveLength(1);
+      expect(tree!.root.findAllByType(Pressable)).toHaveLength(2);
       const icons = tree!.root.findAllByType(Icon);
-      expect(icons).toHaveLength(3);
+      expect(icons).toHaveLength(4);
       for (const icon of icons) expect(icon.props.color).toBe("#888888");
     },
   );
@@ -423,23 +456,23 @@ describe("turn usage row", () => {
       modelCallCount: 0,
       toolCallCount: 0,
     });
-    expect(text()).toBe("本轮: | 0 calls | 0 calls | 用量未提供 · 已停止");
+    expect(text()).toBe("本轮: | 0 calls | 0 calls | 用量未提供 · 已停止 | 截图");
   });
 
   it("does not present legacy Thinking and partial ACP tool counts as trace statistics", async () => {
     await render({ ...ready(), reasoningCount: 4, toolCallCount: 18 });
-    expect(text()).toBe("本轮: | 16.37K");
+    expect(text()).toBe("本轮: | 16.37K | 截图");
   });
 
   it("distinguishes unavailable trace counts from a known zero", async () => {
     await render({ ...ready(), modelCallCount: null, toolCallCount: null });
-    expect(text()).toBe("本轮: | — calls | — calls | 16.37K");
+    expect(text()).toBe("本轮: | — calls | — calls | 16.37K | 截图");
     await act(async () =>
       tree!.update(
         <TurnUsageRow {...props({ ...ready(), modelCallCount: 10, toolCallCount: 28 })} />,
       ),
     );
-    expect(text()).toBe("本轮: | 10 calls | 28 calls | 16.37K");
+    expect(text()).toBe("本轮: | 10 calls | 28 calls | 16.37K | 截图");
   });
 
   it("keeps the tooltip open when the pointer moves from the total onto its content", async () => {
@@ -463,11 +496,38 @@ describe("turn usage row", () => {
   it("supports keyboard focus, Escape dismissal, and blur", async () => {
     vi.useFakeTimers();
     await render(ready());
-    await act(async () => trigger().props.onFocus());
+    const event = { currentTarget: { matches: () => true } };
+    await act(async () => trigger().props.onFocus(event));
     expect(bridge.create).toHaveBeenCalledTimes(1);
     await act(async () => bridge.create.mock.lastCall![0]());
     expect(bridge.dispose).toHaveBeenCalledOnce();
-    await act(async () => trigger().props.onFocus());
+    await act(async () => trigger().props.onFocus(event));
+    await act(async () => {
+      trigger().props.onBlur();
+      vi.advanceTimersByTime(150);
+    });
+    expect(bridge.dispose).toHaveBeenCalledTimes(2);
+  });
+
+  it("closes on pointer leave even if a mouse click has focused the trigger", async () => {
+    vi.useFakeTimers();
+    await render(ready());
+    await hover();
+    await act(async () => {
+      trigger().props.onFocus({ currentTarget: { matches: () => false } });
+      trigger().props.onHoverOut();
+      vi.advanceTimersByTime(150);
+    });
+    expect(bridge.dispose).toHaveBeenCalledOnce();
+    expect(trigger().props["aria-describedby"]).toBeUndefined();
+  });
+
+  it("clears hover state when explicitly dismissed before another keyboard opening", async () => {
+    vi.useFakeTimers();
+    await render(ready());
+    await hover();
+    await act(async () => bridge.create.mock.lastCall![0]());
+    await act(async () => trigger().props.onFocus({ currentTarget: { matches: () => true } }));
     await act(async () => {
       trigger().props.onBlur();
       vi.advanceTimersByTime(150);
@@ -486,6 +546,31 @@ describe("turn usage row", () => {
       trigger().props.onHoverOut();
       pending(200, 400, 72, 18);
     });
+    expect(bridge.create).not.toHaveBeenCalled();
+  });
+
+  it("ignores an obsolete measurement after leaving and entering again", async () => {
+    const pending: ((x: number, y: number, width: number, height: number) => void)[] = [];
+    measure.mockImplementation((callback) => pending.push(callback));
+    await render(ready());
+    await act(async () => {
+      trigger().props.onHoverIn();
+      trigger().props.onHoverOut();
+      trigger().props.onHoverIn();
+      pending[1](200, 400, 72, 18);
+    });
+    await syncPopup();
+    const top = popup!.root.findByType(Pressable).props.style.top;
+    const renders = bridge.render.mock.calls.length;
+    await act(async () => pending[0](0, 0, 72, 18));
+    expect(bridge.render).toHaveBeenCalledTimes(renders);
+    expect(popup!.root.findByType(Pressable).props.style.top).toBe(top);
+  });
+
+  it("does not open against a detached or hidden trigger with a zero-sized anchor", async () => {
+    measure.mockImplementation((callback) => callback(0, 0, 0, 0));
+    await render(ready());
+    await act(async () => trigger().props.onHoverIn());
     expect(bridge.create).not.toHaveBeenCalled();
   });
 

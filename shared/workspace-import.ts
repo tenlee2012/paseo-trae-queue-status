@@ -16,8 +16,10 @@ export const listWorkspaceImports = defineRpc({
   name: "sessions.list",
   input: z.object({
     workspaceId,
+    scope: z.enum(["workspace", "all"]).default("workspace"),
     query: z.string().max(200).default(""),
     limit: z.number().int().min(1).max(200).default(50),
+    refresh: z.boolean().optional(),
   }),
   output: z.object({
     workspaceId,

@@ -1,5 +1,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { describe, expect, it, vi } from "vitest";
+import { listWorkspaceImports } from "../shared/workspace-import.js";
 import type { ImportClient } from "./local-import-client.js";
 import { canonicalSessionCwd } from "./session-persistence.js";
 import { WorkspaceImports } from "./workspace-import.js";
@@ -66,6 +67,30 @@ function setup() {
 }
 
 describe("workspace-bound imports", () => {
+  it("defaults the source scope to the destination directory and preserves the search and display limit", async () => {
+    const { service, paseo, client } = setup();
+    client.fetchRecentProviderSessions.mockResolvedValue({
+      requestId: "list",
+      entries: [candidate(), candidate('plugin:{"version":1,"data":{"sessionId":"another"}}')],
+    });
+    const input = listWorkspaceImports.input.parse({
+      workspaceId: "workspace-B",
+      query: "saved",
+      limit: 1,
+    });
+    expect(input.scope).toBe("workspace");
+    const result = await service.list(paseo, input);
+    expect(client.fetchRecentProviderSessions).toHaveBeenCalledWith({
+      providers: ["traecli-queue"],
+      cwd: B,
+      query: "saved",
+      limit: 200,
+    });
+    expect(result.entries).toHaveLength(1);
+    expect(result.entries[0].preview).toBe("Preview");
+    expect(result).toMatchObject({ workspaceId: "workspace-B", directory: B });
+  });
+
   it("lists all source directories using the panel's explicit destination", async () => {
     const { service, paseo, client, ref, refresh } = setup();
     client.fetchRecentProviderSessions.mockResolvedValue({
@@ -87,6 +112,7 @@ describe("workspace-bound imports", () => {
     });
     const result = await service.list(paseo, {
       workspaceId: "workspace-B",
+      scope: "all",
       query: "Saved",
       limit: 100,
     });
@@ -97,6 +123,7 @@ describe("workspace-bound imports", () => {
       query: "Saved",
       limit: 200,
     });
+    expect(client.fetchRecentProviderSessions.mock.calls[0][0]).not.toHaveProperty("cwd");
     expect(result).toMatchObject({
       workspaceId: "workspace-B",
       directory: B,
@@ -105,6 +132,18 @@ describe("workspace-bound imports", () => {
       entries: [{ title: "Saved conversation", preview: "First prompt\n原目录：/old/workspace/A" }],
     });
     expect(client.close).toHaveBeenCalledOnce();
+    await expect(
+      service.import(paseo, {
+        workspaceId: result.workspaceId,
+        providerHandleId: result.entries[0].providerHandleId,
+      }),
+    ).resolves.toEqual({ agentId: "agent-in-B", workspaceId: "workspace-B", cwd: B });
+    expect(client.importAgent).toHaveBeenCalledWith({
+      providerId: "traecli-queue",
+      providerHandleId: handle(2, await canonicalSessionCwd(B)),
+      cwd: B,
+      workspaceId: "workspace-B",
+    });
   });
 
   it.each([1, 2])("rebinds a v%i handle from A to B even when the list lost B", async (version) => {
@@ -130,7 +169,12 @@ describe("workspace-bound imports", () => {
       requestId: "list",
       entries: [{ ...candidate(), cwd: `${B}/.` }],
     });
-    const result = await service.list(paseo, { workspaceId: "workspace-B", query: "", limit: 50 });
+    const result = await service.list(paseo, {
+      workspaceId: "workspace-B",
+      scope: "workspace",
+      query: "",
+      limit: 50,
+    });
     expect(result.entries[0]).toMatchObject({ preview: "Preview", providerHandleId: handle() });
   });
 
@@ -206,7 +250,12 @@ describe("workspace-bound imports", () => {
       entries: [candidate(), available],
       filteredAlreadyImportedCount: 2,
     });
-    const result = await service.list(paseo, { workspaceId: "workspace-B", query: "", limit: 1 });
+    const result = await service.list(paseo, {
+      workspaceId: "workspace-B",
+      scope: "workspace",
+      query: "",
+      limit: 1,
+    });
     expect(result.entries.map((entry) => entry.providerHandleId)).toEqual([
       available.providerHandleId,
     ]);
@@ -303,7 +352,14 @@ describe("workspace-bound imports", () => {
       entries: [candidate()],
     });
     expect(
-      (await service.list(paseo, { workspaceId: "workspace-B", query: "", limit: 50 })).entries,
+      (
+        await service.list(paseo, {
+          workspaceId: "workspace-B",
+          scope: "workspace",
+          query: "",
+          limit: 50,
+        })
+      ).entries,
     ).toEqual([]);
     finish();
     await failed;

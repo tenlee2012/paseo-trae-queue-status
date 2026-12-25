@@ -189,10 +189,12 @@ export class TraeSubagents {
     }
     const input = record(params.update.rawInput);
     const output = record(params.update.rawOutput);
+    const parentId = root.children.get(meta.parentThreadId)?.id ?? root.id;
     let child = root.children.get(meta.childThreadId);
-    if (!child) {
-      const parentId = root.children.get(meta.parentThreadId)?.id ?? root.id;
-      const id = JSON.stringify([root.id, "trae-subagent", meta.childThreadId]);
+    if (!child && (meta.type === "subagent_child" || meta.action === "spawn_agent")) {
+      // Provider root IDs change on every open. Native thread IDs survive a
+      // restore, so the daemon can upsert the same child instead of adding one.
+      const id = JSON.stringify([root.nativeId, "trae-subagent", meta.childThreadId]);
       child = {
         id,
         nativeId: meta.childThreadId,
@@ -227,9 +229,10 @@ export class TraeSubagents {
       root.deferred = [];
       for (const entry of deferred) this.accept(root, entry.params, entry.meta);
     }
-    if (child.closed) return;
-    if (typeof input.runInBackground === "boolean") child.background = input.runInBackground;
-    if (meta.type === "subagent_child") {
+    if (child?.closed) return;
+    if (child && typeof input.runInBackground === "boolean")
+      child.background = input.runInBackground;
+    if (child && meta.type === "subagent_child") {
       if (output.type === "subagent_completion") {
         this.end(child, terminalState(output.status) ?? "failed");
         return;
@@ -242,9 +245,10 @@ export class TraeSubagents {
     // The spawn tool completes as soon as the child is accepted. Its completed
     // status says nothing about whether the child has finished its work.
     if (
-      meta.action === "spawn_agent" ||
-      meta.action === "resume_agent" ||
-      meta.action === "send_input"
+      child &&
+      (meta.action === "spawn_agent" ||
+        meta.action === "resume_agent" ||
+        meta.action === "send_input")
     ) {
       const key = String(params.update.toolCallId);
       if (!child.startedControls.has(key)) {
@@ -255,16 +259,21 @@ export class TraeSubagents {
     const controls = root.children.get(meta.parentThreadId)?.timeline ?? root.controls;
     for (const item of controls.accept(params.update)) {
       if (item.type !== "tool_call") continue;
-      this.item(child.parentId, {
-        ...item,
-        detail: {
-          type: "sub_agent",
-          childSessionId: child.id,
-          ...(meta.agentRole ? { subAgentType: meta.agentRole } : {}),
-          description: child.description ?? child.title,
-          log: contentText(params.update.content),
-        },
-      });
+      this.item(
+        child?.parentId ?? parentId,
+        child
+          ? {
+              ...item,
+              detail: {
+                type: "sub_agent",
+                childSessionId: child.id,
+                ...(meta.agentRole ? { subAgentType: meta.agentRole } : {}),
+                description: child.description ?? child.title,
+                log: contentText(params.update.content),
+              },
+            }
+          : item,
+      );
     }
     for (const [nativeId, value] of Object.entries(record(input.agentsStates))) {
       const target = root.children.get(nativeId);

@@ -11,17 +11,18 @@ let root: string;
 let path: string;
 let calls: TraeCallCounts;
 
-function record(type: string, payload: object = {}, turn = turnId, thread = nativeId) {
-  return (
+function traceRecord(prefix: "codex" | "trae") {
+  return (type: string, payload: object = {}, turn = turnId, thread = nativeId) =>
     JSON.stringify({
       schema_version: 1,
       wall_time_unix_ms: startedAt,
       thread_id: thread,
-      codex_turn_id: turn,
+      [`${prefix}_turn_id`]: turn,
       payload: { type, ...payload },
-    }) + "\n"
-  );
+    }) + "\n";
 }
+
+const record = traceRecord("codex");
 
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "trae-call-counts-test-"));
@@ -43,59 +44,71 @@ afterEach(async () => {
 });
 
 describe("native trace call counts", () => {
-  it("aligns 10 model requests and 28 tools including exec wrappers and hidden nested calls", async () => {
-    const records = [record("codex_turn_started")];
-    for (let i = 0; i < 10; i++) {
-      records.push(record("inference_started", { inference_call_id: `inference-${i}` }));
-      records.push(record("inference_completed", { inference_call_id: `inference-${i}` }));
-    }
-    for (let i = 0; i < 9; i++) {
+  it.each(["codex", "trae"] as const)(
+    "counts exec and nested tools in %s traces",
+    async (prefix) => {
+      const encode = traceRecord(prefix);
+      const records = [encode(`${prefix}_turn_started`)];
+      for (let i = 0; i < 10; i++) {
+        records.push(encode("inference_started", { inference_call_id: `inference-${i}` }));
+        records.push(encode("inference_completed", { inference_call_id: `inference-${i}` }));
+      }
+      for (let i = 0; i < 9; i++) {
+        records.push(
+          encode("code_cell_started", {
+            model_visible_call_id: `exec-${i}`,
+            source_js: "text('tools.fake() is not an invocation');",
+          }),
+        );
+      }
+      for (let i = 0; i < 19; i++) {
+        const id = `code-mode-nested:exec-${i % 9}:tool-${i}`;
+        records.push(
+          encode("tool_call_started", {
+            tool_call_id: id,
+            model_visible_call_id: null,
+            kind: { type: "other", name: i === 18 ? "clock" : "exec_command" },
+          }),
+        );
+        records.push(encode("tool_call_runtime_started", { tool_call_id: id }));
+        records.push(
+          encode("tool_call_ended", { tool_call_id: id, status: i === 0 ? "failed" : "completed" }),
+        );
+      }
+      // Replayed dispatches, resumed code cells, and alternate representations of
+      // the outer call must not inflate the count.
       records.push(
-        record("code_cell_started", {
-          model_visible_call_id: `exec-${i}`,
-          source_js: "text('tools.fake() is not an invocation');",
+        records[1],
+        records[21],
+        encode("tool_call_started", {
+          tool_call_id: "outer-alias",
+          model_visible_call_id: "exec-0",
         }),
       );
-    }
-    for (let i = 0; i < 19; i++) {
-      const id = `code-mode-nested:exec-${i % 9}:tool-${i}`;
       records.push(
-        record("tool_call_started", {
-          tool_call_id: id,
-          model_visible_call_id: null,
-          kind: { type: "other", name: i === 18 ? "clock" : "exec_command" },
-        }),
+        encode(
+          "inference_started",
+          { inference_call_id: "child-request" },
+          turnId,
+          "child-session",
+        ),
       );
-      records.push(record("tool_call_runtime_started", { tool_call_id: id }));
       records.push(
-        record("tool_call_ended", { tool_call_id: id, status: i === 0 ? "failed" : "completed" }),
+        encode("tool_call_started", { tool_call_id: "child-tool" }, turnId, "child-session"),
       );
-    }
-    // Replayed dispatches, resumed code cells, and alternate representations of
-    // the outer call must not inflate the count.
-    records.push(
-      records[1],
-      records[21],
-      record("tool_call_started", { tool_call_id: "outer-alias", model_visible_call_id: "exec-0" }),
-    );
-    records.push(
-      record("inference_started", { inference_call_id: "child-request" }, turnId, "child-session"),
-    );
-    records.push(
-      record("tool_call_started", { tool_call_id: "child-tool" }, turnId, "child-session"),
-    );
-    records.push(record("codex_turn_ended", { status: "completed" }));
-    await writeFile(path, records.join(""));
-    const [first, concurrent] = await Promise.all([calls.read(nativeId), calls.read(nativeId)]);
-    expect(concurrent).toEqual(first);
-    expect(first?.get(turnId)).toEqual({
-      startedAt,
-      complete: true,
-      modelCallCount: 10,
-      toolCallCount: 28,
-    });
-    expect((await calls.read(nativeId))?.get(turnId)?.toolCallCount).toBe(28);
-  });
+      records.push(encode(`${prefix}_turn_ended`, { status: "completed" }));
+      await writeFile(path, records.join(""));
+      const [first, concurrent] = await Promise.all([calls.read(nativeId), calls.read(nativeId)]);
+      expect(concurrent).toEqual(first);
+      expect(first?.get(turnId)).toEqual({
+        startedAt,
+        complete: true,
+        modelCallCount: 10,
+        toolCallCount: 28,
+      });
+      expect((await calls.read(nativeId))?.get(turnId)?.toolCallCount).toBe(28);
+    },
+  );
 
   it("counts model calls without Thinking text, tracks failures, and isolates adjacent turns", async () => {
     await writeFile(

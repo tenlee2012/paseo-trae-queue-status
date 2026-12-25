@@ -2,9 +2,11 @@ import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
+import type { PaseoApi } from "@getpaseo/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { turnUsageKind, turnUsageSchema } from "../shared/turn-usage.js";
 import { TraeTurnUsage } from "./turn-usage.js";
+import { TraeSessionUsage } from "./session-usage.js";
 import type { TurnCallCounts } from "./call-counts.js";
 import { testPrices, testPricing } from "./fixtures/model-prices.js";
 
@@ -128,7 +130,167 @@ function tool(
 }
 
 describe("per-turn usage", () => {
-  it("includes delayed usage records while a cold price fetch crosses the retry deadline", async () => {
+  it("bounds a native timeline settlement while a cold price fetch is pending and prevents later row reassignment", async () => {
+    usage.dispose();
+    let resolvePrices!: (prices: typeof testPrices) => void;
+    usage = new TraeTurnUsage((event) => events.push(event), {
+      env: { TRAECLI_HOME: root },
+      now: () => now,
+      retryMs: 100,
+      timeoutMs: 1000,
+      pricing: {
+        getCatalog: () =>
+          new Promise<typeof testPrices>((resolve) => {
+            resolvePrices = resolve;
+          }),
+      },
+    });
+    usage.bind("paseo", nativeId);
+    await start();
+    const native = {
+      id: "native",
+      source: "prompt" as const,
+      state: "completed" as const,
+      startedAt: now,
+      endedAt: now,
+    };
+    usage.observe(
+      { type: "session.turn", sessionId: "paseo", turnId: "paseo-turn-1", state: "completed" },
+      native,
+    );
+    const waiting = usage.waitUntilSettled("paseo", "paseo-turn-1");
+    now += 1001;
+    await vi.advanceTimersByTimeAsync(1001);
+    await waiting;
+    expect(rows().at(-1)).toMatchObject({
+      state: "unavailable",
+      source: { sessionId: nativeId, turnIds: ["native"] },
+    });
+    const length = rows().length;
+    await appendFile(path, context("native") + request("native", 100, 10));
+    resolvePrices(testPrices);
+    await usage.prepare("paseo");
+    expect(rows()).toHaveLength(length);
+  });
+
+  it("releases a timeline settlement wait when the native session closes", async () => {
+    await start();
+    usage.observe({
+      type: "session.turn",
+      sessionId: "paseo",
+      turnId: "paseo-turn-1",
+      state: "completed",
+    });
+    const waiting = usage.waitUntilSettled("paseo", "paseo-turn-1");
+    usage.release("paseo");
+    await waiting;
+    const length = rows().length;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(rows()).toHaveLength(length);
+  });
+
+  it("preserves explicit native source without token totals through pending and unavailable states", async () => {
+    await start();
+    await appendFile(path, record("event_msg", { type: "task_started", turn_id: "native-turn-1" }));
+    await end();
+    const source = { sessionId: nativeId, turnIds: ["native-turn-1"] };
+    expect(rows().at(-1)).toMatchObject({
+      state: "pending",
+      source,
+      inputTokens: null,
+      outputTokens: null,
+      cost: null,
+    });
+    now += 1001;
+    await usage.prepare("paseo");
+    expect(rows().at(-1)).toMatchObject({
+      state: "unavailable",
+      source,
+      inputTokens: null,
+      outputTokens: null,
+      cost: null,
+    });
+
+    const refresh = vi.fn();
+    const pricing = { getCatalog: vi.fn() };
+    const sessionUsage = new TraeSessionUsage({ env: { TRAECLI_HOME: root }, pricing });
+    const paseo = { agents: { ref: () => ({ refresh }) } } as unknown as PaseoApi;
+    try {
+      expect(
+        await Promise.all(
+          (["pending", "unavailable"] as const).map((state) =>
+            sessionUsage.getTurnCost(paseo, {
+              agentId: "paseo",
+              timestamp: now,
+              usage: {
+                ...rows().at(-1)!,
+                state,
+                inputTokens: 100,
+                outputTokens: 10,
+                cachedInputTokens: 50,
+              },
+            }),
+          ),
+        ),
+      ).toEqual([{ cost: null }, { cost: null }]);
+      expect(refresh).not.toHaveBeenCalled();
+      expect(pricing.getCatalog).not.toHaveBeenCalled();
+    } finally {
+      sessionUsage.dispose();
+    }
+  });
+
+  it("does not manufacture a source when native turn attribution is missing", async () => {
+    await start();
+    await end();
+    expect(rows().at(-1)?.source).toBeUndefined();
+    now += 1001;
+    await usage.prepare("paseo");
+    expect(rows().at(-1)).toMatchObject({ state: "unavailable", inputTokens: null });
+    expect(rows().at(-1)?.source).toBeUndefined();
+  });
+
+  it("settles local tokens and call counts while the price download is still pending", async () => {
+    usage.dispose();
+    const pricing = { getCatalog: vi.fn(() => new Promise<typeof testPrices>(() => {})) };
+    usage = new TraeTurnUsage((event) => events.push(event), {
+      env: { TRAECLI_HOME: root },
+      now: () => now,
+      retryMs: 100,
+      timeoutMs: 1000,
+      callCounts: { read: async () => callSnapshots },
+      pricing,
+    });
+    usage.bind("paseo", nativeId);
+    await start();
+    callSnapshots.set("native", {
+      startedAt: now,
+      complete: true,
+      modelCallCount: 1,
+      toolCallCount: 2,
+    });
+    await appendFile(path, context("native") + request("native"));
+    now += 50;
+    usage.observe({
+      type: "session.turn",
+      sessionId: "paseo",
+      turnId: "paseo-turn-1",
+      state: "completed",
+    });
+    const settled = usage.waitUntilSettled("paseo", "paseo-turn-1");
+    await vi.waitFor(() => expect(rows().at(-1)?.state).toBe("ready"));
+    expect(await settled).toMatchObject({
+      state: "ready",
+      inputTokens: 100,
+      outputTokens: 10,
+      modelCallCount: 1,
+      toolCallCount: 2,
+      cost: null,
+    });
+    expect(pricing.getCatalog).toHaveBeenCalledOnce();
+  });
+
+  it("includes delayed records already present when the final local read starts", async () => {
     usage.dispose();
     let resolvePrices!: (prices: typeof testPrices) => void;
     const pricing = {
@@ -158,6 +320,7 @@ describe("per-turn usage", () => {
       turnId: "paseo-turn-1",
       state: "completed",
     });
+    await usage.prepare("paseo");
     await appendFile(path, delayed);
     now += 2000;
     resolvePrices(testPrices);
@@ -501,7 +664,12 @@ describe("per-turn usage", () => {
     expect(rows().at(-1)?.state).toBe("pending");
     await appendFile(path, line.slice(-8));
     await usage.prepare("paseo");
-    expect(rows().map((row) => row.state)).toEqual(["pending", "ready"]);
+    const updates = rows();
+    expect(updates.map((row) => row.state)).toEqual(["pending", "pending", "ready"]);
+    expect(updates[0].source).toBeUndefined();
+    const source = { sessionId: nativeId, turnIds: ["native-turn-1"] };
+    expect(updates[1]).toMatchObject({ source, inputTokens: null });
+    expect(updates[2]).toMatchObject({ source, inputTokens: 100 });
   });
 
   it("continues updating partial totals while the last request flushes", async () => {

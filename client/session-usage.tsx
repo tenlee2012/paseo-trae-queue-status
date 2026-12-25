@@ -6,9 +6,10 @@ import type {
   PluginClientContext,
 } from "@getpaseo/plugin/client";
 import { useAgent, useRpc } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type ComponentType } from "react";
+import type { SubagentMessageObserverProps } from "./subagent-messages.js";
 import { Pressable, Text, View } from "react-native";
 import {
   emptySessionUsage,
@@ -16,6 +17,12 @@ import {
   type SessionUsageSnapshot,
 } from "../shared/session-usage.js";
 import { formatCost, formatTokenCost, formatTokens } from "./model-usage.js";
+import {
+  claimUsagePopover,
+  createUsagePopoverOwner,
+  type UsagePopoverOwner,
+} from "./usage-popover.js";
+import { observeWebDismissal } from "./web.js";
 
 const unavailable: SessionUsageSnapshot = {
   ...emptySessionUsage,
@@ -31,6 +38,7 @@ interface SessionUsageTarget {
   agentId: string;
   sessionKey: string | null;
   publish(snapshot: SessionUsageSnapshot): void;
+  popoverOwner?: UsagePopoverOwner;
 }
 
 function useSessionUsage({ agentId, sessionKey, publish }: SessionUsageTarget) {
@@ -64,14 +72,34 @@ export function SessionUsageIcon({
   ...target
 }: SessionUsageTarget & Pick<PluginButtonIconProps, "size" | "color">) {
   useSessionUsage(target);
+  useEffect(() => () => target.popoverOwner?.dismiss(), [target.popoverOwner]);
   return <Icon name="Database" size={size} color={color} />;
 }
 
 export function SessionUsagePopover({
   theme,
   layout,
+  close,
+  rawPopover = false,
   ...target
-}: SessionUsageTarget & Pick<PluginButtonContentProps, "theme" | "layout">) {
+}: SessionUsageTarget &
+  Pick<PluginButtonContentProps, "theme" | "layout" | "close"> & { rawPopover?: boolean }) {
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  const { popoverOwner } = target;
+  useEffect(() => {
+    const dismiss = () => closeRef.current();
+    const release = claimUsagePopover(dismiss);
+    const detach = popoverOwner?.attach(dismiss);
+    // The host owns the backdrop. A pointer capture listener here
+    // would close before the pill's toggle and make the same click reopen it.
+    const stopObserving = observeWebDismissal(dismiss);
+    return () => {
+      stopObserving();
+      detach?.();
+      release();
+    };
+  }, [popoverOwner]);
   const { data, isError, isPending, refetch } = useSessionUsage(target);
   const snapshot = isError ? unavailable : (data ?? emptySessionUsage);
   const rows = [
@@ -91,11 +119,21 @@ export function SessionUsagePopover({
     { label: "输出 Token", value: snapshot.outputTokens, total: snapshot.tokens },
     { label: "推理 Token", value: snapshot.reasoningOutputTokens, total: snapshot.tokens },
   ];
-  return (
-    <View style={{ width: layout.compact ? "100%" : 320, maxWidth: "100%", gap: 8 }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, marginBottom: 4 }}>
-        {isPending ? "会话用量统计中…" : "本次会话"}
-      </Text>
+  const content = (
+    <>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, marginBottom: 4 }}>
+          {isPending ? "会话用量统计中…" : "本次会话"}
+        </Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="关闭会话用量明细"
+          onPress={close}
+          hitSlop={8}
+        >
+          <Icon name="X" size={16} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      </View>
       {rows.map(({ label, value, total, indent }) => (
         <View key={label} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Text
@@ -139,27 +177,44 @@ export function SessionUsagePopover({
       ))}
       <View style={{ borderTopWidth: 1, borderColor: theme.colors.border, marginVertical: 4 }} />
       <View
-        style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 8 }}
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+        }}
       >
         <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
           Token 总量
         </Text>
-        <Text
-          selectable
-          accessibilityLabel={
-            snapshot.tokens === null
-              ? "未提供"
-              : `${formatTokens(snapshot.tokens)} tokens | ${formatCost(snapshot.cost)}`
-          }
+        <View
           style={{
-            color: theme.colors.foreground,
-            fontSize: 14,
-            fontWeight: "600",
-            fontVariant: ["tabular-nums"],
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "flex-end",
+            marginLeft: "auto",
+            gap: 8,
           }}
         >
-          {snapshot.tokens === null ? "未提供" : formatTokenCost(snapshot.tokens, snapshot.cost)}
-        </Text>
+          <Text
+            selectable
+            accessibilityLabel={
+              snapshot.tokens === null
+                ? "未提供"
+                : `${formatTokens(snapshot.tokens)} tokens | ${formatCost(snapshot.cost)}`
+            }
+            style={{
+              color: theme.colors.foreground,
+              fontSize: 14,
+              fontWeight: "600",
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {snapshot.tokens === null ? "未提供" : formatTokenCost(snapshot.tokens, snapshot.cost)}
+          </Text>
+        </View>
       </View>
       {snapshot.refreshError ? (
         <View style={{ gap: 8, marginTop: 4 }}>
@@ -171,6 +226,26 @@ export function SessionUsagePopover({
           </Pressable>
         </View>
       ) : null}
+    </>
+  );
+  const desktopWidth = 320;
+  const padding = 12;
+  return rawPopover ? (
+    <ScrollView
+      style={{
+        width: layout.compact ? "100%" : desktopWidth + 2 * padding,
+        maxWidth: "100%",
+        flexGrow: 0,
+        flexShrink: 1,
+        minHeight: 0,
+      }}
+      contentContainerStyle={{ padding, gap: 8 }}
+    >
+      {content}
+    </ScrollView>
+  ) : (
+    <View style={{ width: layout.compact ? "100%" : desktopWidth, maxWidth: "100%", gap: 8 }}>
+      {content}
     </View>
   );
 }
@@ -179,16 +254,24 @@ interface Pill {
   workspaceId: string;
   sessionKey: string | null;
   registration: PluginButtonRegistration;
+  popoverOwner: UsagePopoverOwner;
 }
 
-export function contributeSessionUsage(client: PluginClientContext): () => void {
+export function contributeSessionUsage(
+  client: PluginClientContext,
+  ObserveMessages?: ComponentType<SubagentMessageObserverProps>,
+): () => void {
+  // Paseo 0.20 added actions and moved popover padding and scrolling into plugins.
+  const rawPopover = "addAction" in client && typeof client.addAction === "function";
   const pills = new Map<string, Pill>();
   const lifetime = new AbortController();
   let unsubscribe: (() => void) | undefined;
   let revision = 0;
   let changed = new Set<string>();
   const remove = (id: string) => {
-    pills.get(id)?.registration.remove();
+    const pill = pills.get(id);
+    pill?.popoverOwner.dismiss();
+    pill?.registration.remove();
     pills.delete(id);
   };
   const register = (agent: PaseoAgent) => {
@@ -203,6 +286,7 @@ export function contributeSessionUsage(client: PluginClientContext): () => void 
     const previous = pills.get(agentId);
     if (previous?.workspaceId === workspaceId && previous.sessionKey === sessionKey) return;
     remove(agentId);
+    const popoverOwner = createUsagePopoverOwner();
     let registration: PluginButtonRegistration;
     let signature = "";
     const publish = (snapshot: SessionUsageSnapshot) => {
@@ -226,27 +310,35 @@ export function contributeSessionUsage(client: PluginClientContext): () => void 
         title: "本次会话 token 用量，点击查看明细。",
         label: "—",
         icon: (props) => (
-          <SessionUsageIcon
-            {...props}
-            agentId={agentId}
-            sessionKey={sessionKey}
-            publish={publish}
-          />
+          <>
+            <SessionUsageIcon
+              {...props}
+              agentId={agentId}
+              sessionKey={sessionKey}
+              publish={publish}
+              popoverOwner={popoverOwner}
+            />
+            {ObserveMessages ? (
+              <ObserveMessages agentId={agentId} hostId={props.host.id} sessionKey={sessionKey} />
+            ) : null}
+          </>
         ),
         behavior: {
           kind: "popover",
           Content: (props) => (
             <SessionUsagePopover
               {...props}
+              rawPopover={rawPopover}
               agentId={agentId}
               sessionKey={sessionKey}
               publish={publish}
+              popoverOwner={popoverOwner}
             />
           ),
         },
       },
     });
-    pills.set(agentId, { workspaceId, sessionKey, registration });
+    pills.set(agentId, { workspaceId, sessionKey, registration, popoverOwner });
   };
   const reconcile = async (first: PaseoAgentListResult) => {
     const current = ++revision;

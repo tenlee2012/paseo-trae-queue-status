@@ -1,20 +1,32 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { QueueStatusCard } from "./client/queue-status.js";
+import { contributeQueueStatusPill } from "./client/queue-status-pill.js";
 import { refreshModelLoads } from "./client/model-load-refresh.js";
 import { queueStatusKind, queueStatusSchema } from "./shared/queue-status.js";
 import { modelStatusIcon } from "./client/icons.js";
 import { ModelStatusPanel, ModelStatusScreen } from "./client/model-status-panel.js";
 import { ModelStatusSidebarItem } from "./client/model-status-sidebar.js";
 import { WorkspaceImportPanel } from "./client/workspace-import-panel.js";
-import { TurnUsageRow } from "./client/turn-usage.js";
-import { turnUsageKind, turnUsageSchema } from "./shared/turn-usage.js";
+import { contributeTurnInsights } from "./client/turn-insights/index.js";
 import { contributeSessionUsage } from "./client/session-usage.js";
+import { contributeSubagentMessages } from "./client/subagent-messages.js";
+import { PluginSettings } from "./client/plugin-settings.js";
+import { contributeHistoryAttachments } from "./client/history-attachments.js";
+import { contributeWorkspaceConversationCounts } from "./client/workspace-conversation-counts.js";
 
 export default function contribute(client: PluginClientContext) {
+  const settingsScreenId = "settings";
+  const openPluginSettings = () => client.openSettings(settingsScreenId);
+  client.addSettingsScreen({
+    id: settingsScreenId,
+    title: "插件设置",
+    icon: "Settings",
+    Component: PluginSettings,
+  });
   client.addScreen({
     id: "model-status",
     title: "TraeX 模型状态",
-    Component: ModelStatusScreen,
+    Component: (props) => <ModelStatusScreen {...props} openPluginSettings={openPluginSettings} />,
   });
   client.addSidebarHeaderItem({
     id: "model-status",
@@ -43,7 +55,7 @@ export default function contribute(client: PluginClientContext) {
     title: "TraeX 模型状态",
     icon: modelStatusIcon,
     locations: ["workspace", "explorer"],
-    Component: ModelStatusPanel,
+    Component: (props) => <ModelStatusPanel {...props} openPluginSettings={openPluginSettings} />,
   });
   client.addCommandCenterItem({
     id: "model-status",
@@ -61,16 +73,20 @@ export default function contribute(client: PluginClientContext) {
     schema: queueStatusSchema,
     Component: QueueStatusCard,
   });
-  client.addTimelineRenderer({
-    kind: turnUsageKind,
-    version: 1,
-    schema: turnUsageSchema,
-    Component: TurnUsageRow,
-  });
-  const disposeSessionUsage = contributeSessionUsage(client);
+  const disposeTurnInsights = contributeTurnInsights(client);
+  const disposeQueuePill = contributeQueueStatusPill(client);
+  const subagentMessages = contributeSubagentMessages(client);
+  const disposeHistoryAttachments = contributeHistoryAttachments(client);
+  const disposeSessionUsage = contributeSessionUsage(client, subagentMessages.Observer);
   const disposeModelLoads = refreshModelLoads(client.paseo.providers);
+  const disposeWorkspaceConversationCounts = contributeWorkspaceConversationCounts(client);
   return () => {
+    disposeTurnInsights();
+    disposeQueuePill();
     disposeSessionUsage();
+    subagentMessages.dispose();
+    disposeHistoryAttachments();
     disposeModelLoads();
+    disposeWorkspaceConversationCounts();
   };
 }

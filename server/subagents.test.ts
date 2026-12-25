@@ -21,7 +21,111 @@ function frame(index: number, replacements: Record<string, string> = {}): AcpStr
   return JSON.parse(text);
 }
 
+function controlFrame(action: string, childId: string, parentNativeId = "native-1") {
+  const message = JSON.parse(JSON.stringify(frame(0)));
+  message.params.update.toolCallId = `${action}:${childId}`;
+  message.params.update.title = action;
+  message.params.update.rawInput = {
+    senderThreadId: parentNativeId,
+    receiverThreadIds: [childId],
+    agentsStates: {},
+  };
+  message.params.update._meta.traex = {
+    type: "subagent_control",
+    action,
+    parentThreadId: parentNativeId,
+    childThreadId: childId,
+    parentToolCallId: message.params.update.toolCallId,
+  };
+  return message;
+}
+
 describe("TRAE native subagents", () => {
+  it.each(["wait_agent", "send_input", "resume_agent"])(
+    "keeps %s results on the parent without opening an unknown child",
+    (action) => {
+      const { bridge, events } = fixture();
+      const message = controlFrame(action, "unknown-child");
+      expect(bridge.capture(message)).toBe(true);
+      message.params.update = {
+        ...message.params.update,
+        sessionUpdate: "tool_call_update",
+        status: "failed",
+        rawInput: {
+          ...message.params.update.rawInput,
+          agentsStates: { "unknown-child": { status: "not_found" } },
+        },
+        rawOutput: { error: "Agent not found" },
+      };
+      expect(bridge.capture(message)).toBe(true);
+      bridge.finish("parent", "completed");
+
+      expect(events.filter((event) => event.type !== "timeline.item")).toEqual([]);
+      expect(events.at(-1)).toMatchObject({
+        type: "timeline.item",
+        sessionId: "parent",
+        item: {
+          type: "tool_call",
+          id: `${action}:unknown-child`,
+          status: "failed",
+          error: { error: "Agent not found" },
+        },
+      });
+      const last = events.at(-1);
+      if (last?.type !== "timeline.item") throw new Error("Missing control result");
+      expect(last.item).toHaveProperty("detail", {
+        type: "unknown",
+        input: message.params.update.rawInput,
+        output: { error: "Agent not found" },
+      });
+    },
+  );
+
+  it("keeps unknown nested control results on the direct parent", () => {
+    const { bridge, events } = fixture();
+    bridge.capture(frame(0));
+    const parent = events.find((event) => event.type === "session.opened")!;
+    const message = controlFrame("wait_agent", "unknown-child", "child-1");
+    message.params.update.status = "failed";
+    message.params.update.rawInput.agentsStates = {
+      "unknown-child": { status: "not_found" },
+    };
+    bridge.capture(message);
+
+    expect(events.filter((event) => event.type === "session.opened")).toHaveLength(1);
+    expect(events.at(-1)).toMatchObject({
+      type: "timeline.item",
+      sessionId: parent.sessionId,
+      item: { type: "tool_call", id: "wait_agent:unknown-child", status: "failed" },
+    });
+  });
+
+  it("completes a known child from its wait result without opening another session", () => {
+    const { bridge, events } = fixture();
+    bridge.capture(frame(0));
+    const child = events.find((event) => event.type === "session.opened")!;
+    const message = controlFrame("wait_agent", "child-1");
+    message.params.update.status = "completed";
+    message.params.update.rawInput.agentsStates = {
+      "child-1": { status: "completed", message: "Child finished" },
+    };
+    bridge.capture(message);
+
+    expect(events.filter((event) => event.type === "session.opened")).toHaveLength(1);
+    expect(events.at(-1)).toMatchObject({
+      type: "session.turn",
+      sessionId: child.sessionId,
+      state: "completed",
+    });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "timeline.item",
+        sessionId: child.sessionId,
+        item: expect.objectContaining({ text: "Child finished" }),
+      }),
+    );
+  });
+
   it("projects captured live child messages and completion into native Paseo sessions", () => {
     const { bridge, events } = fixture();
     for (let i = 0; i < captured.length; i++) expect(bridge.capture(frame(i))).toBe(true);
@@ -106,6 +210,19 @@ describe("TRAE native subagents", () => {
     bridge.capture(nested);
     const children = events.filter((event) => event.type === "session.opened");
     expect(children[1].parentSessionId).toBe(children[0].sessionId);
+  });
+
+  it("keeps child identities stable when the same native parent reopens with a new runtime ID", () => {
+    const { bridge, events } = fixture();
+    bridge.capture(frame(0));
+    const first = events.find((event) => event.type === "session.opened")!;
+    bridge.release("parent");
+    bridge.bind("reopened-runtime", "native-1", "/fixture");
+    bridge.capture(frame(0));
+    const reopened = events.findLast((event) => event.type === "session.opened")!;
+    expect(reopened.sessionId).toBe(first.sessionId);
+    expect(reopened.parentSessionId).toBe("reopened-runtime");
+    expect(events.filter((event) => event.type === "session.opened")).toHaveLength(2);
   });
 
   it("recognizes nested control metadata inside a projected child and preserves background ancestry", () => {

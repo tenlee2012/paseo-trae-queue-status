@@ -74,6 +74,47 @@ const snapshot = (input: number, output: number) => ({
 });
 
 describe("session lifetime token usage", () => {
+  it("recovers an attributed old turn without including other turns or foreign sessions", async () => {
+    const history =
+      meta() +
+      request(100, 10, "one", id, { cached_input_tokens: undefined }) +
+      request(20, 2, "two") +
+      request(900, 90, "foreign", "other-session") +
+      at("token_usage_record", {
+        thread_id: id,
+        turn_id: "unrelated-turn",
+        response_id: "other",
+        usage: counts(200, 20),
+        thread_token_usage: counts(2000, 200),
+      });
+    await writeFile(path, history);
+    const { paseo } = agent();
+    const input = { agentId: "paseo-agent", source: { sessionId: id, turnIds: ["native-turn"] } };
+    expect(await service.getTurnUsage(paseo, input)).toEqual({
+      cost: null,
+      inputTokens: 120,
+      outputTokens: 12,
+      cachedInputTokens: null,
+      cacheCreationInputTokens: 0,
+      reasoningOutputTokens: 12,
+    });
+    expect(
+      await service.getTurnUsage(paseo, {
+        ...input,
+        source: { sessionId: id, turnIds: ["native-turn", "missing-turn"] },
+      }),
+    ).toBeNull();
+    const readFileSpy = vi.spyOn(SessionUsageFile.prototype, "read");
+    expect(
+      await service.getTurnUsage(paseo, {
+        ...input,
+        source: { sessionId: "other-session", turnIds: ["native-turn"] },
+      }),
+    ).toBeNull();
+    expect(readFileSpy).not.toHaveBeenCalled();
+    expect(await readFile(path, "utf8")).toBe(history);
+  });
+
   it("prices DeepSeek session totals and recovers an existing turn's missing cost", async () => {
     service.dispose();
     service = new TraeSessionUsage({
@@ -84,7 +125,7 @@ describe("session lifetime token usage", () => {
     await writeFile(
       path,
       meta() +
-        at("turn_context", { model: "DeepSeek-V4.1-Flash" }) +
+        at("turn_context", { model: "deepseek-flash" }) +
         request(100_000, 10_000, "one", id, {
           cached_input_tokens: 80_000,
           cache_creation_input_tokens: undefined,

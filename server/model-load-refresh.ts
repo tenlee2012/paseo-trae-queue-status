@@ -5,9 +5,15 @@ import type { RpcOutput } from "@getpaseo/plugin";
 import type { getModelStatus, ModelStatus } from "../shared/model-status.js";
 import { modelStatusLabel, parseModelStatus } from "./model-status.js";
 
+export interface ModelBackendVariants {
+  standardKey?: string;
+  maxKey?: string;
+}
+
 const modelsSchema = z.array(
   z.object({
     config_name: z.string().optional(),
+    backend_model: z.string().optional(),
     name: z.string(),
     _meta: z.unknown().optional(),
   }),
@@ -23,6 +29,8 @@ interface ModelLoadRefreshOptions {
 export class TraeModelLoadRefresh {
   private readonly listeners = new Set<() => void>();
   private labels = new Map<string, string>();
+  private labelsByName = new Map<string, string>();
+  private variants = new Map<string, ModelBackendVariants>();
   private statuses: ModelStatus[] = [];
   private startupModels: string[] = [];
   private signature = "";
@@ -37,9 +45,13 @@ export class TraeModelLoadRefresh {
     this.intervalMs = options.intervalMs ?? 30_000;
   }
 
+  contextVariants(modelId: string): ModelBackendVariants | undefined {
+    return this.variants.get(modelId);
+  }
+
   apply(models: readonly ProviderModel[]): readonly ProviderModel[] {
     return models.map((model) => {
-      const label = this.labels.get(model.id);
+      const label = this.labels.get(model.id) ?? this.labelsByName.get(model.id);
       return label === undefined ? model : { ...model, label };
     });
   }
@@ -56,10 +68,10 @@ export class TraeModelLoadRefresh {
     };
   }
 
-  refresh(): Promise<boolean> {
+  refresh(force = false): Promise<boolean> {
     if (this.disposed) return Promise.reject(new Error("Model status service is closed"));
     if (this.pending) return this.pending;
-    if (this.refreshedAt !== null && Date.now() - this.refreshedAt < this.intervalMs) {
+    if (!force && this.refreshedAt !== null && Date.now() - this.refreshedAt < this.intervalMs) {
       return Promise.resolve(false);
     }
     this.abort = new AbortController();
@@ -70,10 +82,10 @@ export class TraeModelLoadRefresh {
     return this.pending;
   }
 
-  async getStatus(): Promise<RpcOutput<typeof getModelStatus>> {
+  async getStatus(force = false): Promise<RpcOutput<typeof getModelStatus>> {
     let refreshError: string | null = null;
     try {
-      await this.refresh();
+      await this.refresh(force);
     } catch {
       // Keep the last good snapshot. CLI stderr can contain host-local details;
       // the panel only needs to know whether it is displaying stale data.
@@ -118,19 +130,41 @@ export class TraeModelLoadRefresh {
     // Quota-depleted rows omit config_name. Their names can still exactly match
     // an existing ACP model ID; apply() only updates models ACP already exposes.
     const labels = new Map<string, string>();
+    const variants = new Map<string, ModelBackendVariants>();
     const statuses = new Map<string, ModelStatus>();
     for (const model of models) {
       const id = model.config_name ?? model.name;
+      const standardKey = model.backend_model?.trim() || undefined;
+      if (standardKey) variants.set(id, { standardKey });
       labels.set(id, modelStatusLabel(model.name, model._meta));
       statuses.set(id, parseModelStatus(id, model.name, model._meta));
+    }
+    const nameCounts = new Map<string, number>();
+    for (const model of models) {
+      nameCounts.set(model.name, (nameCounts.get(model.name) ?? 0) + 1);
+    }
+    const labelsByName = new Map<string, string>();
+    for (const model of models) {
+      const id = model.config_name ?? model.name;
+      const label = labels.get(id);
+      if (
+        label &&
+        model.name !== id &&
+        nameCounts.get(model.name) === 1 &&
+        !labels.has(model.name)
+      ) {
+        labelsByName.set(model.name, label);
+      }
     }
     const signature = JSON.stringify(
       [...labels].toSorted(([left], [right]) => left.localeCompare(right)),
     );
     this.refreshedAt = Date.now();
+    this.variants = variants;
     this.statuses = [...statuses.values()];
     if (signature === this.signature) return false;
     this.labels = labels;
+    this.labelsByName = labelsByName;
     this.signature = signature;
     for (const listener of this.listeners) listener();
     return true;

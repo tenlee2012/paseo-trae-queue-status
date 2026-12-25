@@ -8,4 +8,7 @@ export const queueStatusSchema = z.object({
   state: z.string().nullable(),
   position: z.number().nullable(),
   active: z.boolean(),
+  nativeTurnId: z.string().optional(),
 });
+
+export type QueueStatusData = z.output<typeof queueStatusSchema>;

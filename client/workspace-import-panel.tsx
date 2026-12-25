@@ -1,6 +1,7 @@
 import { useRpc, useWorkspace, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import type { RpcInput } from "@getpaseo/plugin";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { formatImportErrorMessage } from "./workspace-import-error.js";
@@ -12,7 +13,7 @@ import {
 
 export function WorkspaceImportPanel(props: PluginWorkspacePanelProps) {
   // A panel can be reused after switching workspaces or hosts. Remount the form
-  // so its search, pending state and success link belong to exactly one target.
+  // so its scope, search, pending state and success link belong to one target.
   return <WorkspaceImportForm key={`${props.host.id}/${props.workspaceId}`} {...props} />;
 }
 
@@ -32,6 +33,7 @@ function WorkspaceImportForm({
   const cache = useQueryClient();
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
+  const [scope, setScope] = useState<RpcInput<typeof listWorkspaceImports>["scope"]>("workspace");
   const [limit, setLimit] = useState(50);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const refreshing = useRef(false);
@@ -52,10 +54,13 @@ function WorkspaceImportForm({
   }, [search]);
 
   const sessions = useQuery({
-    queryKey: ["trae-workspace-imports", host.id, workspaceId, query, limit],
-    queryFn: () => list({ workspaceId, query, limit }),
+    queryKey: ["trae-workspace-imports", host.id, workspaceId, scope, query, limit],
+    queryFn: () =>
+      list({ workspaceId, scope, query, limit, ...(refreshing.current ? { refresh: true } : {}) }),
     staleTime: 15_000,
-    placeholderData: keepPreviousData,
+    // Retain matching rows during searches within a scope, never across scopes.
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[3] === scope ? previousData : undefined,
     refetchInterval: 30_000,
     refetchOnWindowFocus: false,
     retry: false,
@@ -125,7 +130,34 @@ function WorkspaceImportForm({
             {directory}
           </Text>
         ) : null}
-        <Text style={muted}>可选择任意原目录的会话，保留历史并在此目录继续。</Text>
+        <Text style={muted}>
+          {scope === "workspace"
+            ? "当前仅显示此目录的会话；切换到全部会话可从其他目录导入。"
+            : "显示此主机全部目录的会话，导入后保留历史并在当前工作区目录继续。"}
+        </Text>
+      </View>
+      <View style={{ flexDirection: "row", gap: 8 }}>
+        {(["workspace", "all"] as const).map((value) => (
+          <Pressable
+            key={value}
+            testID={`trae-session-scope-${value}`}
+            accessibilityRole="button"
+            accessibilityState={{ selected: scope === value }}
+            onPress={() => {
+              setScope(value);
+              setLimit(50);
+            }}
+            style={{
+              ...button,
+              flex: 1,
+              borderColor: scope === value ? colors.accent : colors.border,
+            }}
+          >
+            <Text style={{ ...text, color: scope === value ? colors.accent : colors.foreground }}>
+              {value === "workspace" ? "当前工作区" : "全部会话"}
+            </Text>
+          </Pressable>
+        ))}
       </View>
       <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
         <TextInput

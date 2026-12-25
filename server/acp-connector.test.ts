@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createProcessAcpConnector, createTraeAcpSteeringRegistry } from "./acp-connector.js";
 import { modelStatusLabel } from "./model-status.js";
@@ -100,7 +101,7 @@ describe("TRAE model status labels", () => {
     [150.1, "🔴 150.1%"],
     [214, "🔴 214%"],
   ])("shows the load color for %s percent without capping the value", (percent, suffix) => {
-    expect(modelStatusLabel("Alder", { trae: { load: { percent } } })).toBe(`Alder ${suffix}`);
+    expect(modelStatusLabel("Alpha", { trae: { load: { percent } } })).toBe(`Alpha ${suffix}`);
   });
 
   it.each([
@@ -110,7 +111,7 @@ describe("TRAE model status labels", () => {
     { trae: { load: { percent: -1 } } },
     { trae: { load: { percent: "140" } } },
   ])("leaves model names unchanged when load metadata is missing or invalid (%j)", (metadata) => {
-    expect(modelStatusLabel("Alder", metadata)).toBe("Alder");
+    expect(modelStatusLabel("Alpha", metadata)).toBe("Alpha");
   });
 
   it.each([
@@ -127,21 +128,21 @@ describe("TRAE model status labels", () => {
     [{ applies: true, remainingPercent: "50" }, ""],
   ])("shows remaining quota only when applicable and known (%j)", (weeklyQuota, suffix) => {
     expect(
-      modelStatusLabel("quota-model", { trae: { load: { percent: 257 }, weeklyQuota } }),
-    ).toBe(`quota-model 🔴 257%${suffix}`);
+      modelStatusLabel("quota-model-fixture", { trae: { load: { percent: 257 }, weeklyQuota } }),
+    ).toBe(`quota-model-fixture 🔴 257%${suffix}`);
   });
 
   it("shows quota independently of absent or invalid load data", () => {
     expect(
-      modelStatusLabel("quota-model", {
+      modelStatusLabel("openrouter-fixture", {
         trae: { weeklyQuota: { applies: true, remainingPercent: 0 } },
       }),
-    ).toBe("quota-model · 周剩余 0%");
+    ).toBe("openrouter-fixture · 周剩余 0%");
     expect(
-      modelStatusLabel("quota-model", {
+      modelStatusLabel("openrouter-fixture", {
         trae: { load: { percent: -1 }, weeklyQuota: { applies: true, remainingPercent: 40 } },
       }),
-    ).toBe("quota-model · 周剩余 40%");
+    ).toBe("openrouter-fixture · 周剩余 40%");
   });
 });
 
@@ -283,7 +284,7 @@ describe("ACP process connector", () => {
       expect(opened.value).toMatchObject({
         result: {
           configOptions: [
-            { id: "model", currentValue: "alder" },
+            { id: "model", currentValue: "alpha" },
             {
               id: "trae_context_mode",
               currentValue: "standard",
@@ -305,9 +306,9 @@ describe("ACP process connector", () => {
       expect((await reader.read()).value).toMatchObject({
         id: 2,
         result: {
-          nativeModelId: "alder/max/high",
+          nativeModelId: "alpha/max/high",
           configOptions: [
-            { id: "model", currentValue: "alder" },
+            { id: "model", currentValue: "alpha" },
             { id: "trae_context_mode", currentValue: "max" },
             { id: "effort", currentValue: "high" },
           ],
@@ -385,6 +386,295 @@ describe("ACP process connector", () => {
   });
 });
 
+describe.each(["session/new", "session/load"])("TRAE system prompt on %s", (method) => {
+  const sessionParams = {
+    cwd: "/tmp/project",
+    mcpServers: [],
+    ...(method === "session/load" ? { sessionId: "native-1" } : {}),
+  };
+
+  it("appends the original text while preserving every parameter, metadata field and input", async () => {
+    await withSystemPromptConnector(async (request) => {
+      const text = "  保留原文\nFollow workspace instructions.\t ";
+      const message = {
+        jsonrpc: "2.0" as const,
+        id: "open",
+        method,
+        params: {
+          cwd: "/tmp/project",
+          mcpServers: [{ name: "local", command: "node", args: ["server.js"], env: [] }],
+          ...(method === "session/load" ? { sessionId: "native-1" } : {}),
+          custom: { flags: ["keep"] },
+          _meta: {
+            _paseo: { systemPrompt: text, workspace: { id: "workspace-1" } },
+            trae: { keep: true },
+            other: ["metadata"],
+          },
+        },
+        _meta: { trace: "request-metadata" },
+      };
+      const original = structuredClone(message);
+      expect(await request(message)).toHaveProperty("result.received", {
+        ...original,
+        params: {
+          ...original.params,
+          systemPrompt: { mode: "append", content: [{ type: "text", text }] },
+        },
+      });
+      expect(message).toEqual(original);
+    });
+  });
+
+  it("injects when the explicit top-level value is undefined", async () => {
+    await withSystemPromptConnector(async (request) => {
+      const message = {
+        jsonrpc: "2.0" as const,
+        id: "open",
+        method,
+        params: {
+          ...sessionParams,
+          systemPrompt: undefined,
+          _meta: { _paseo: { systemPrompt: "instructions" } },
+        },
+      };
+      expect(await request(message)).toHaveProperty("result.received", {
+        ...message,
+        params: {
+          ...message.params,
+          systemPrompt: { mode: "append", content: [{ type: "text", text: "instructions" }] },
+        },
+      });
+      expect(message.params).toHaveProperty("systemPrompt", undefined);
+    });
+  });
+
+  it.each([
+    { label: "metadata", params: {} },
+    { label: "Paseo metadata", params: { _meta: {} } },
+    { label: "private prompt", params: { _meta: { _paseo: { workspaceId: "workspace-1" } } } },
+  ])("leaves requests unchanged when $label is missing", async ({ params }) => {
+    await withSystemPromptConnector(async (request) => {
+      const message = {
+        jsonrpc: "2.0" as const,
+        id: "open",
+        method,
+        params: { ...sessionParams, ...params },
+      };
+      expect(await request(message)).toHaveProperty("result.received", message);
+    });
+  });
+
+  it.each([
+    { label: "undefined", systemPrompt: undefined },
+    { label: "null", systemPrompt: null },
+    { label: "empty text", systemPrompt: "" },
+    { label: "whitespace", systemPrompt: " \t\r\n " },
+    { label: "number", systemPrompt: 0 },
+    { label: "boolean", systemPrompt: true },
+    { label: "array", systemPrompt: ["instructions"] },
+    { label: "object", systemPrompt: { text: "instructions" } },
+  ])("does not inject empty or non-string private prompts ($label)", async ({ systemPrompt }) => {
+    await withSystemPromptConnector(async (request) => {
+      const message = {
+        jsonrpc: "2.0" as const,
+        id: "open",
+        method,
+        params: { ...sessionParams, _meta: { _paseo: { systemPrompt }, other: "keep" } },
+      };
+      const original = structuredClone(message);
+      expect(await request(message)).toHaveProperty(
+        "result.received",
+        JSON.parse(JSON.stringify(original)),
+      );
+      expect(message).toEqual(original);
+    });
+  });
+
+  it.each([
+    null,
+    "",
+    false,
+    0,
+    { mode: "replace", content: [{ type: "text", text: "explicit replacement" }] },
+    { mode: "append", content: [{ type: "text", text: "already appended" }] },
+  ])(
+    "preserves an explicit top-level prompt without adding private instructions (%j)",
+    async (systemPrompt) => {
+      await withSystemPromptConnector(async (request) => {
+        const message = {
+          jsonrpc: "2.0" as const,
+          id: "open",
+          method,
+          params: {
+            ...sessionParams,
+            systemPrompt,
+            _meta: { _paseo: { systemPrompt: "private instructions must not win" }, other: "keep" },
+          },
+        };
+        const original = structuredClone(message);
+        expect(await request(message)).toHaveProperty("result.received", original);
+        expect(message).toEqual(original);
+      });
+    },
+  );
+
+  it("retains one appended prompt through automatic close/load cancellation recovery", async () => {
+    await withSystemPromptConnector(async (request, write, read) => {
+      const text = "  Recovery instructions\n保留末尾空白  ";
+      const opening = {
+        jsonrpc: "2.0" as const,
+        id: "open",
+        method,
+        params: {
+          cwd: "/tmp/project",
+          mcpServers: [],
+          ...(method === "session/load" ? { sessionId: "native-1" } : {}),
+          _meta: { _paseo: { systemPrompt: text, workspaceId: "workspace-1" }, other: "keep" },
+        },
+      };
+      const original = structuredClone(opening);
+      const nativeParams = {
+        ...original.params,
+        systemPrompt: { mode: "append", content: [{ type: "text", text }] },
+      };
+      await request(opening);
+      const firstPrompt = {
+        sessionId: "native-1",
+        prompt: [{ type: "text", text: "hang until session/close" }],
+      };
+      await write({
+        jsonrpc: "2.0",
+        id: "hung-prompt",
+        method: "session/prompt",
+        params: firstPrompt,
+      });
+      await write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "native-1" } });
+      expect(await read()).toEqual({
+        jsonrpc: "2.0",
+        id: "hung-prompt",
+        result: { stopReason: "cancelled" },
+      });
+      const nextPrompt = {
+        sessionId: "native-1",
+        prompt: [{ type: "text", text: "report the recovered requests" }],
+      };
+      expect(
+        await request({
+          jsonrpc: "2.0",
+          id: "next-prompt",
+          method: "session/prompt",
+          params: nextPrompt,
+        }),
+      ).toEqual({
+        jsonrpc: "2.0",
+        id: "next-prompt",
+        result: {
+          stopReason: "end_turn",
+          requests: [
+            { method, params: nativeParams },
+            { method: "session/prompt", params: firstPrompt },
+            { method: "session/cancel", params: { sessionId: "native-1" } },
+            { method: "session/close", params: { sessionId: "native-1" } },
+            { method: "session/load", params: { ...nativeParams, sessionId: "native-1" } },
+            { method: "session/prompt", params: nextPrompt },
+          ],
+        },
+      });
+      expect(opening).toEqual(original);
+    }, SYSTEM_PROMPT_RECOVERY_ACP);
+  }, 10_000);
+});
+
+describe("TRAE system prompt method boundary", () => {
+  it("leaves a session/new request without parameters unchanged", async () => {
+    await withSystemPromptConnector(async (request) => {
+      const message = { jsonrpc: "2.0" as const, id: "open", method: "session/new" };
+      expect(await request(message)).toHaveProperty("result.received", message);
+    });
+  });
+
+  it.each(["session/prompt", "session/list", "session/set_mode", "custom/session/new"])(
+    "does not convert private prompts on %s",
+    async (method) => {
+      await withSystemPromptConnector(async (request) => {
+        const message = {
+          jsonrpc: "2.0" as const,
+          id: "other",
+          method,
+          params: {
+            sessionId: "native-1",
+            prompt: [{ type: "text", text: "user text" }],
+            modeId: "custom-mode",
+            _meta: { _paseo: { systemPrompt: "private instructions" } },
+          },
+        };
+        const original = structuredClone(message);
+        expect(await request(message)).toHaveProperty("result.received", original);
+        expect(message).toEqual(original);
+      });
+    },
+  );
+});
+
+const SYSTEM_PROMPT_ACP = String.raw`
+const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  send({ jsonrpc: "2.0", id: request.id, result: { sessionId: "native-1", received: request } });
+});
+`;
+
+const SYSTEM_PROMPT_RECOVERY_ACP = String.raw`
+const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
+const requests = [];
+let pendingPrompt;
+let promptCount = 0;
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  requests.push({ method: request.method, params: request.params });
+  if (request.method === "session/new") {
+    send({ jsonrpc: "2.0", id: request.id, result: { sessionId: "native-1" } });
+  } else if (request.method === "session/load") {
+    send({ jsonrpc: "2.0", id: request.id, result: {} });
+  } else if (request.method === "session/prompt") {
+    if (++promptCount === 1) pendingPrompt = request;
+    else send({ jsonrpc: "2.0", id: request.id, result: { stopReason: "end_turn", requests } });
+  } else if (request.method === "session/close") {
+    if (pendingPrompt) {
+      send({ jsonrpc: "2.0", id: pendingPrompt.id, result: { stopReason: "cancelled" } });
+      pendingPrompt = undefined;
+    }
+    send({ jsonrpc: "2.0", id: request.id, result: {} });
+  }
+  // session/cancel intentionally does not settle the first prompt.
+});
+`;
+
+async function withSystemPromptConnector(
+  run: (
+    request: (message: AcpStreamMessage) => Promise<AcpStreamMessage | undefined>,
+    write: (message: AcpStreamMessage) => Promise<void>,
+    read: () => Promise<AcpStreamMessage | undefined>,
+  ) => Promise<void>,
+  script = SYSTEM_PROMPT_ACP,
+): Promise<void> {
+  const connector = createProcessAcpConnector({ command: process.execPath, args: ["-e", script] });
+  const reader = connector.readable.getReader();
+  const writer = connector.writable.getWriter();
+  const write = (message: AcpStreamMessage) => writer.write(message);
+  const read = async () => (await reader.read()).value;
+  const request = async (message: AcpStreamMessage) => {
+    await write(message);
+    return read();
+  };
+  try {
+    await run(request, write, read);
+  } finally {
+    await reader.cancel();
+    writer.releaseLock();
+  }
+}
+
 function timeout<T>(value: T, timeoutMs: number): Promise<T> {
   return new Promise((resolve) => setTimeout(() => resolve(value), timeoutMs));
 }
@@ -393,10 +683,11 @@ const CONTEXT_ACP = String.raw`
 const readline = require("node:readline");
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
 const configOptions = [
-  { id: "model", name: "Model", category: "model", type: "select", currentValue: "alder", options: [
-    { value: "alder", name: "Alder", _meta: { trae: { supportsMaxMode: true } } },
+  { id: "model", name: "Model", category: "model", type: "select", currentValue: "alpha", options: [
+    { value: "alpha", name: "Alpha", _meta: { trae: { supportsMaxMode: true } } },
     { value: "small", name: "Small", _meta: { trae: { supportsMaxMode: false } } },
     { value: "router", name: "Router", _meta: { trae: { supportsMaxMode: true } } },
+    ...(process.env.BARE_MAX ? [{ value: "Bare-Max-Fixture", name: "Bare-Max-Label", _meta: { trae: { supportsMaxMode: true, contextWindow: 256000, maxContextWindow: 1000000 } } }] : []),
   ] },
   { id: "effort", name: "Thinking", category: "thought_level", type: "select", currentValue: "high", options: [
     { value: "low", name: "Low" }, { value: "high", name: "High" },
@@ -405,8 +696,9 @@ const configOptions = [
 if (process.env.MODEL_LOAD) configOptions[0].options[0]._meta.trae.load = { percent: 150 };
 if (process.env.GROUP_MODELS) configOptions[0].options = [{ group: "available", name: "Available", options: configOptions[0].options }];
 if (process.env.NATIVE_CONTEXT) configOptions.push({ id: "native_context", name: "Context", category: "model_config", type: "select", currentValue: "standard", options: [{value:"standard",name:"Standard"},{value:"max",name:"Max"}] });
-let currentModelId = process.env.INITIAL_MODEL || "alder/high";
-const ids = ["alder/low", "alder/high", "alder/max/low", "alder/max/high", "small", "router/high", "router/max", "router/max/high", "router/max/max"];
+let currentModelId = process.env.INITIAL_MODEL || "alpha/high";
+const ids = ["alpha/low", "alpha/high", "alpha/max/low", "alpha/max/high", "small", "router/high", "router/max", "router/max/high", "router/max/max", ...(process.env.BARE_MAX ? ["Bare-Max-Fixture"] : [])];
+const acceptedWireIds = new Set([...ids, ...(process.env.BARE_MAX ? ["Bare-Max-Fixture__dev", "Bare-Max-Fixture__max", "ultra-std-key", "ultra-max-key"] : [])]);
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const request = JSON.parse(line);
   if (request.method === "session/new") send({ jsonrpc: "2.0", id: request.id, result: {
@@ -415,7 +707,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   } });
   else if (request.method === "session/set_model") {
     if (request.params.modelId === process.env.REJECT_MODEL) send({ jsonrpc: "2.0", id: request.id, error: { code: -32000, message: "Max temporarily unavailable" } });
-    else if (!ids.includes(request.params.modelId)) send({ jsonrpc: "2.0", id: request.id, error: { code: -32602, message: "Invalid model" } });
+    else if (!acceptedWireIds.has(request.params.modelId)) send({ jsonrpc: "2.0", id: request.id, error: { code: -32602, message: "Invalid model" } });
     else {
       currentModelId = request.params.modelId;
       send({ jsonrpc: "2.0", id: request.id, result: { nativeModelId: currentModelId } });
@@ -434,11 +726,13 @@ async function withContextConnector(
     request: (message: import("@getpaseo/plugin/server/acp").AcpStreamMessage) => Promise<unknown>,
   ) => Promise<void>,
   env: NodeJS.ProcessEnv = {},
+  modelVariants?: (modelId: string) => { standardKey?: string; maxKey?: string } | undefined,
 ): Promise<void> {
   const stream = createProcessAcpConnector({
     command: process.execPath,
     args: ["-e", CONTEXT_ACP],
     env: { ...process.env, ...env },
+    modelVariants,
   });
   const reader = stream.readable.getReader();
   const writer = stream.writable.getWriter();
@@ -481,14 +775,14 @@ describe("TRAE context mode configuration", () => {
     async (grouped) => {
       await withContextConnector(
         async (request) => {
-          const alder = {
-            value: "alder",
-            name: "Alder 🟡 150%",
+          const alpha = {
+            value: "alpha",
+            name: "Alpha 🟡 150%",
             _meta: { trae: { load: { percent: 150 } } },
           };
           const options = grouped
-            ? [{ group: "available", options: [alder, { name: "Small" }, { name: "Router" }] }]
-            : [alder, { name: "Small" }, { name: "Router" }];
+            ? [{ group: "available", options: [alpha, { name: "Small" }, { name: "Router" }] }]
+            : [alpha, { name: "Small" }, { name: "Router" }];
           expect(await request(setting(2, "speed", true))).toMatchObject({
             result: {
               configOptions: [
@@ -518,20 +812,20 @@ describe("TRAE context mode configuration", () => {
   it("preserves Max when changing thinking, returns to Standard, and normalizes unsupported models", async () => {
     await withContextConnector(async (request) => {
       expect(await request(setting(2, "trae_context_mode", "max"))).toMatchObject({
-        result: { nativeModelId: "alder/max/high" },
+        result: { nativeModelId: "alpha/max/high" },
       });
       expect(await request(setting(3, "effort", "low"))).toMatchObject({
         result: {
-          nativeModelId: "alder/max/low",
+          nativeModelId: "alpha/max/low",
           configOptions: [
-            { currentValue: "alder" },
+            { currentValue: "alpha" },
             { currentValue: "max" },
             { currentValue: "low" },
           ],
         },
       });
       expect(await request(setting(4, "trae_context_mode", "standard"))).toMatchObject({
-        result: { nativeModelId: "alder/low" },
+        result: { nativeModelId: "alpha/low" },
       });
       await request(setting(5, "trae_context_mode", "max"));
       expect(await request(setting(6, "model", "small"))).toMatchObject({
@@ -551,11 +845,11 @@ describe("TRAE context mode configuration", () => {
         id: 7,
         error: { code: -32602 },
       });
-      expect(await request(setting(8, "model", "alder"))).toMatchObject({
+      expect(await request(setting(8, "model", "alpha"))).toMatchObject({
         result: {
-          nativeModelId: "alder/low",
+          nativeModelId: "alpha/low",
           configOptions: [
-            { currentValue: "alder" },
+            { currentValue: "alpha" },
             { currentValue: "standard" },
             { currentValue: "low" },
           ],
@@ -603,16 +897,16 @@ describe("TRAE context mode configuration", () => {
         });
         expect(await request(setting(3, "effort", "low"))).toMatchObject({
           result: {
-            nativeModelId: "alder/low",
+            nativeModelId: "alpha/low",
             configOptions: [
-              { currentValue: "alder" },
+              { currentValue: "alpha" },
               { currentValue: "standard" },
               { currentValue: "low" },
             ],
           },
         });
       },
-      { REJECT_MODEL: "alder/max/high" },
+      { REJECT_MODEL: "alpha/max/high" },
     );
   });
 
@@ -621,16 +915,16 @@ describe("TRAE context mode configuration", () => {
       async (request) => {
         expect(await request(setting(2, "effort", "low"))).toMatchObject({
           result: {
-            nativeModelId: "alder/max/low",
+            nativeModelId: "alpha/max/low",
             configOptions: [
-              { currentValue: "alder" },
+              { currentValue: "alpha" },
               { currentValue: "max" },
               { currentValue: "low" },
             ],
           },
         });
       },
-      { INITIAL_MODEL: "alder/max/high" },
+      { INITIAL_MODEL: "alpha/max/high" },
     );
   });
 
@@ -640,7 +934,7 @@ describe("TRAE context mode configuration", () => {
       expect(await request(setting(3, "speed", true))).toMatchObject({
         result: {
           configOptions: [
-            { id: "model", currentValue: "alder" },
+            { id: "model", currentValue: "alpha" },
             { id: "trae_context_mode", currentValue: "max" },
             { id: "effort", currentValue: "high" },
             { id: "speed", currentValue: true },
@@ -664,6 +958,78 @@ describe("TRAE context mode configuration", () => {
         });
       },
       { NATIVE_CONTEXT: "true" },
+    );
+  });
+
+  it("exposes Max and switches backend variant keys for fixed-reasoning models that support Max", async () => {
+    await withContextConnector(
+      async (request) => {
+        expect(await request(setting(2, "model", "Bare-Max-Fixture"))).toMatchObject({
+          result: {
+            nativeModelId: "Bare-Max-Fixture__dev",
+            configOptions: [
+              { id: "model", currentValue: "Bare-Max-Fixture" },
+              {
+                id: "trae_context_mode",
+                currentValue: "standard",
+                options: [
+                  { value: "standard", name: "Standard" },
+                  { value: "max", name: "Max" },
+                ],
+              },
+            ],
+          },
+        });
+        expect(await request(setting(3, "trae_context_mode", "max"))).toMatchObject({
+          result: {
+            nativeModelId: "Bare-Max-Fixture__max",
+            configOptions: [
+              { id: "model", currentValue: "Bare-Max-Fixture" },
+              { id: "trae_context_mode", currentValue: "max" },
+            ],
+          },
+        });
+        expect(await request(setting(4, "trae_context_mode", "standard"))).toMatchObject({
+          result: {
+            nativeModelId: "Bare-Max-Fixture__dev",
+            configOptions: [
+              { id: "model", currentValue: "Bare-Max-Fixture" },
+              { id: "trae_context_mode", currentValue: "standard" },
+            ],
+          },
+        });
+      },
+      { BARE_MAX: "true" },
+    );
+  });
+
+  it("prefers authoritative app-server variant keys for bare Max models and restores __max sessions", async () => {
+    await withContextConnector(
+      async (request) => {
+        expect(await request(setting(2, "trae_context_mode", "standard"))).toMatchObject({
+          result: {
+            nativeModelId: "ultra-std-key",
+            configOptions: [
+              { id: "model", currentValue: "Bare-Max-Fixture" },
+              { id: "trae_context_mode", currentValue: "standard" },
+            ],
+          },
+        });
+        expect(await request(setting(3, "trae_context_mode", "max"))).toMatchObject({
+          result: {
+            nativeModelId: "ultra-max-key",
+            configOptions: [
+              { id: "model", currentValue: "Bare-Max-Fixture" },
+              { id: "trae_context_mode", currentValue: "max" },
+            ],
+          },
+        });
+      },
+      { BARE_MAX: "true", INITIAL_MODEL: "ultra-max-key" },
+      (modelId) =>
+        modelId === "Bare-Max-Fixture"
+          ? { standardKey: "ultra-std-key", maxKey: "ultra-max-key" }
+          : undefined,
     );
   });
 });

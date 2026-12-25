@@ -37,7 +37,13 @@ const rpcSchema = z.object({
 });
 const callSchema = z.object({ name: z.literal(QUESTION_TOOL_NAME), arguments: inputSchema });
 const answersSchema = z.record(z.string(), z.string());
-type QuestionInput = z.infer<typeof inputSchema>;
+export type QuestionInput = z.infer<typeof inputSchema>;
+export interface QuestionFollowup {
+  permissionId: string;
+  sessionId: string;
+  input: QuestionInput;
+  answers: Record<string, string>;
+}
 interface ToolResult {
   content: Array<{ type: "text"; text: string }>;
   isError?: boolean;
@@ -46,7 +52,10 @@ interface PendingQuestion {
   sessionId: string;
   requestId: string | number;
   input: QuestionInput;
-  resolve(result: ToolResult): void;
+  state: "pending" | "detached";
+  submitting: boolean;
+  response?: ServerResponse;
+  resolve?: (result: ToolResult) => void;
 }
 
 // This small stateless Streamable HTTP server exposes only one local interaction
@@ -59,13 +68,17 @@ export class PaseoQuestionTool {
   private starting: Promise<void> | null = null;
   private closed = false;
 
-  constructor(private readonly emit: (event: ProviderEvent) => void) {
+  constructor(
+    private readonly emit: (event: ProviderEvent) => void,
+    private readonly followup?: (answer: QuestionFollowup) => Promise<void>,
+  ) {
     this.server = createServer((request, response) => {
       void this.route(request, response).catch((error: unknown) => {
         console.error(
           "Paseo question request failed",
           error instanceof Error ? error.message : String(error),
         );
+        if (response.destroyed || response.writableEnded) return;
         if (!response.headersSent) response.writeHead(500);
         response.end();
       });
@@ -85,7 +98,11 @@ export class PaseoQuestionTool {
     return { type: "http", url: `${this.origin}/mcp/${token}`, alwaysLoad: true };
   }
 
-  respond(permissionId: string, sessionId: string, response: ProviderPermissionResponse): void {
+  async respond(
+    permissionId: string,
+    sessionId: string,
+    response: ProviderPermissionResponse,
+  ): Promise<void> {
     const pending = this.pending.get(permissionId);
     if (!pending || pending.sessionId !== sessionId)
       throw new Error(`Unknown Paseo question: ${permissionId}`);
@@ -93,6 +110,7 @@ export class PaseoQuestionTool {
       this.finish(permissionId, cancelledResult());
       return;
     }
+    if (pending.submitting) throw new Error("This question answer is already being submitted");
     const answers = answersSchema.parse(response.updatedInput?.answers);
     for (const question of pending.input.questions) {
       const answer = answers[question.header];
@@ -105,7 +123,29 @@ export class PaseoQuestionTool {
       )
         throw new Error(`Invalid choice: ${question.header}`);
     }
+    // The socket may have closed before Node delivers its close event.
+    if (pending.response?.destroyed || pending.response?.writableEnded) this.detach(permissionId);
+    if (pending.state === "detached") {
+      if (!this.followup)
+        throw new Error("The question request has ended and late answer delivery is unavailable");
+      pending.submitting = true;
+      try {
+        await this.followup({ permissionId, sessionId, input: pending.input, answers });
+        // Cancellation may have removed this question while delivery was in flight.
+        if (this.pending.get(permissionId) === pending)
+          this.finish(permissionId, {
+            content: [{ type: "text", text: JSON.stringify({ answers }) }],
+          });
+      } finally {
+        pending.submitting = false;
+      }
+      return;
+    }
     this.finish(permissionId, { content: [{ type: "text", text: JSON.stringify({ answers }) }] });
+  }
+
+  detachSession(sessionId: string): void {
+    for (const [id, pending] of this.pending) if (pending.sessionId === sessionId) this.detach(id);
   }
 
   cancel(sessionId: string): void {
@@ -263,15 +303,26 @@ export class PaseoQuestionTool {
   }): Promise<ToolResult> {
     const id = `paseo-question:${randomUUID()}`;
     return new Promise((resolve) => {
-      this.pending.set(id, {
+      const onClose = () => {
+        if (!options.response.writableFinished) this.detach(id);
+      };
+      const pending: PendingQuestion = {
         sessionId: options.sessionId,
         requestId: options.requestId,
         input: options.input,
-        resolve,
-      });
-      options.response.once("close", () => {
-        if (!options.response.writableFinished) this.finish(id, cancelledResult());
-      });
+        state: "pending",
+        submitting: false,
+        response: options.response,
+        resolve: (result) => {
+          options.response.removeListener("close", onClose);
+          pending.response = undefined;
+          pending.resolve = undefined;
+          resolve(result);
+        },
+      };
+      this.pending.set(id, pending);
+      options.response.once("close", onClose);
+      if (options.response.destroyed || options.response.writableEnded) this.detach(id);
       this.emit({
         type: "session.permission",
         sessionId: options.sessionId,
@@ -291,14 +342,27 @@ export class PaseoQuestionTool {
     if (!parsed.success) return;
     for (const [id, pending] of this.pending)
       if (pending.sessionId === sessionId && pending.requestId === parsed.data.requestId)
-        this.finish(id, cancelledResult());
+        this.detach(id);
+  }
+
+  private detach(id: string): void {
+    const pending = this.pending.get(id);
+    if (!pending || pending.state === "detached") return;
+    pending.state = "detached";
+    // End the HTTP handler without removing the question from Paseo's UI.
+    pending.resolve?.({
+      content: [
+        { type: "text", text: "The request ended. The question remains available in Paseo." },
+      ],
+      isError: true,
+    });
   }
 
   private finish(id: string, result: ToolResult): void {
     const pending = this.pending.get(id);
     if (!pending) return;
     this.pending.delete(id);
-    pending.resolve(result);
+    pending.resolve?.(result);
     this.emit({
       type: "session.permission_resolved",
       sessionId: pending.sessionId,
@@ -308,7 +372,7 @@ export class PaseoQuestionTool {
 }
 
 function sendJson(response: ServerResponse, payload: unknown): void {
-  if (response.destroyed) return;
+  if (response.destroyed || response.writableEnded) return;
   response.writeHead(200, { "Content-Type": "application/json" });
   response.end(JSON.stringify(payload));
 }

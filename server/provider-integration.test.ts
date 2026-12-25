@@ -3,6 +3,7 @@ import type {
   ProviderConnection,
   ProviderEvent,
   ProviderInput,
+  ProviderTimelineItem,
 } from "@getpaseo/plugin/server/provider";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,12 +14,17 @@ import { TraeModelLoadRefresh } from "./model-load-refresh.js";
 import subagentFrames from "./fixtures/trae-subagents-0.214.1.json";
 import { createTraeQueueStatusProvider } from "./provider.js";
 import { PaseoQuestionTool } from "./question-tool.js";
+import type { QuestionFollowupDelivery } from "./question-followup.js";
 import { canonicalSessionCwd, workspaceSessionPersistence } from "./session-persistence.js";
+import { queueStatusKind } from "../shared/queue-status.js";
 
 let usageTestHome: string;
 beforeAll(async () => {
   usageTestHome = await mkdtemp(join(tmpdir(), "trae-provider-usage-"));
   vi.stubEnv("TRAECLI_HOME", usageTestHome);
+  // A test launched inside the provider inherits its live trace directory.
+  // Let every fixture connection allocate and clean up its own trace bundle.
+  vi.stubEnv("TRAECLI_ROLLOUT_TRACE_ROOT", "");
 });
 afterAll(async () => {
   vi.unstubAllEnvs();
@@ -27,7 +33,7 @@ afterAll(async () => {
 
 const FAKE_TRAE_ACP = String.raw`
 let buffer = "";
-let currentModelId = process.env.INITIAL_MODEL || "alder/high";
+let currentModelId = process.env.INITIAL_MODEL || "alpha/high";
 const modes = { currentModeId: process.env.QUESTION_PERMISSION_MODE || "bypass_permissions", availableModes: [
   { id: "default", name: "Default", description: "Ask before tools" },
   { id: "auto", name: "Auto", description: "Automatically approve safe tools" },
@@ -35,19 +41,27 @@ const modes = { currentModeId: process.env.QUESTION_PERMISSION_MODE || "bypass_p
 ] };
 if (process.env.WITH_PLAN) modes.availableModes.push({ id: "plan", name: "Plan", description: "Inspect without making changes" });
 if (process.env.INITIAL_PLAN) modes.currentModeId = "plan";
-const ids = ["alder/low", "alder/high", "alder/max/low", "alder/max/high", "fixed-model"].filter((id) => !process.env.NO_MAX || !id.includes("/max/"));
+const ids = [
+  "alpha/low",
+  "alpha/high",
+  "alpha/max/low",
+  "alpha/max/high",
+  "Fixed-Reasoning-Fixture",
+  ...(process.env.ULTRAFAST_MODEL ? ["Bare-Max-Fixture"] : []),
+].filter((id) => !process.env.NO_MAX || !id.includes("/max/"));
 const configOptions = [
-  { id: "model", name: "Model", category: "model", type: "select", currentValue: "alder", options: [
-    { value: "alder", name: "Alder", _meta: { trae: { supportsMaxMode: true, load: { percent: 214 } } } },
-    { value: "fixed-model", name: "Fixed Model", _meta: { trae: { supportsMaxMode: false, load: { percent: 140 } } } },
+  { id: "model", name: "Model", category: "model", type: "select", currentValue: "alpha", options: [
+    { value: "alpha", name: "Alpha", _meta: { trae: { supportsMaxMode: true, load: { percent: 214 } } } },
+    { value: "Fixed-Reasoning-Fixture", name: "Fixed-Reasoning", _meta: { trae: { supportsMaxMode: false, load: { percent: 140 } } } },
+    ...(process.env.ULTRAFAST_MODEL ? [{ value: "Bare-Max-Fixture", name: "Bare-Max-Label", _meta: { trae: { supportsMaxMode: true, contextWindow: 256000, maxContextWindow: 1000000, load: { percent: 8 } } } }] : []),
   ] },
   { id: "effort", name: "Thinking", category: "thought_level", type: "select", currentValue: "high", options: [
     { value: "low", name: "Low" }, { value: "high", name: "High" },
   ] },
 ];
 if (process.env.QUOTA_MODEL) {
-  ids.push("quota-model/high", "quota-model/max/high");
-  configOptions[0].options.push({ value: "quota-model", name: "quota-model", _meta: { trae: {
+  ids.push("quota-model-fixture/high", "quota-model-fixture/max/high");
+  configOptions[0].options.push({ value: "quota-model-fixture", name: "quota-model-fixture", _meta: { trae: {
     supportsMaxMode: true, load: { percent: 257 },
     weeklyQuota: { applies: true, isDepleted: true, usedPercent: 100, remainingPercent: 0 },
   } } });
@@ -59,15 +73,31 @@ if (process.env.NATIVE_COLLABORATION) configOptions.push({
   currentValue: process.env.INITIAL_COLLABORATION || "default",
   options: process.env.EMPTY_COLLABORATION ? [] : [{ value: "default", name: "Default" }, { value: "plan", name: "Plan" }],
 });
-if (process.env.MODEL_FIXTURE) {
-  const models = JSON.parse(process.env.MODEL_FIXTURE);
+if (process.env.MODEL_FIXTURE || process.env.MODEL_FIXTURE_FILE) {
+  const raw = process.env.MODEL_FIXTURE_FILE
+    ? require("node:fs").readFileSync(process.env.MODEL_FIXTURE_FILE, "utf8")
+    : process.env.MODEL_FIXTURE;
+  const models = JSON.parse(raw);
   ids.splice(0, ids.length, ...models.flatMap((model) => model.nativeIds));
   currentModelId = process.env.INITIAL_MODEL || ids[0];
   configOptions[0].currentValue = models[0].id;
   configOptions[0].options = models.map((model) => ({
-    value: model.id, name: model.name,
-    _meta: { trae: { supportsMaxMode: model.nativeIds.some((id) => id.startsWith(model.id + "/max")) } },
+    value: model.id,
+    name: model.name,
+    ...(model._meta ? { _meta: model._meta } : {}),
   }));
+}
+const modelNames = new Map(configOptions[0].options.map((choice) => [choice.value, choice.name]));
+const nativeModels = () => ids.map((modelId) => {
+  if (!process.env.DISPLAY_MODEL_OPTIONS) return { modelId, name: modelId };
+  const [id, ...suffix] = modelId.split("/");
+  const label = modelNames.get(id);
+  const variant = suffix.length === 2 ? suffix[1] + ", max" : suffix[0];
+  return { modelId, name: variant ? label + " (" + variant + ")" : label };
+});
+if (process.env.DISPLAY_MODEL_OPTIONS) {
+  configOptions[0].currentValue = modelNames.get(configOptions[0].currentValue);
+  for (const choice of configOptions[0].options) choice.value = choice.name;
 }
 if (process.env.NO_MODE_CONFIG) configOptions.splice(configOptions.findIndex((option) => option.category === "mode"), 1);
 let questionServerUrl;
@@ -146,6 +176,10 @@ process.stdin.on("data", (chunk) => {
         },
       });
     } else if (request.method === "session/load") {
+      if (process.env.CANCEL_RECOVERY) {
+        currentModelId = "alpha/low";
+        modes.currentModeId = "default";
+      }
       questionServerUrl = request.params.mcpServers.find((server) => server.name === "paseo_questions")?.url;
       if (process.env.LOAD_CWD_LOG) require("node:fs").writeFileSync(process.env.LOAD_CWD_LOG, request.params.cwd);
       for (const update of JSON.parse(process.env.HISTORY_UPDATES || "[]")) {
@@ -157,7 +191,7 @@ process.stdin.on("data", (chunk) => {
         continue;
       }
       send({ jsonrpc: "2.0", id: request.id, result: { modes: process.env.NO_MODES ? null : modes, configOptions: process.env.OMIT_CONFIG ? undefined : configOptions, models: {
-        currentModelId, availableModels: process.env.OMIT_VARIANTS ? undefined : ids.map((modelId) => ({ modelId, name: modelId })),
+        currentModelId, availableModels: process.env.OMIT_VARIANTS ? undefined : nativeModels(),
       } } });
       setTimeout(() => send({ jsonrpc: "2.0", method: "session/update", params: {
         sessionId: request.params.sessionId,
@@ -169,7 +203,7 @@ process.stdin.on("data", (chunk) => {
         jsonrpc: "2.0",
         id: request.id,
         result: { sessionId: "native-1", modes: process.env.NO_MODES ? null : modes, configOptions: process.env.OMIT_CONFIG ? undefined : configOptions, models: {
-          currentModelId, availableModels: process.env.OMIT_VARIANTS ? undefined : ids.map((modelId) => ({ modelId, name: modelId })),
+          currentModelId, availableModels: process.env.OMIT_VARIANTS ? undefined : nativeModels(),
         } },
       });
       setTimeout(() => send({
@@ -230,13 +264,34 @@ process.stdin.on("data", (chunk) => {
       send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "native-1", update: { sessionUpdate: "config_option_update", configOptions } } });
       send({ jsonrpc: "2.0", id: request.id, result: { configOptions } });
     } else if (request.method === "session/set_model") {
+      if (process.env.SET_MODEL_LOG) require("node:fs").appendFileSync(process.env.SET_MODEL_LOG, request.params.modelId + "\n");
+      const acceptedBareVariants = process.env.ULTRAFAST_MODEL ? ["Bare-Max-Fixture__dev", "Bare-Max-Fixture__max"] : [];
+      const dynamicIds = process.env.MODEL_FIXTURE_FILE
+        ? JSON.parse(require("node:fs").readFileSync(process.env.MODEL_FIXTURE_FILE, "utf8")).flatMap((model) => model.nativeIds)
+        : [];
+      const modelId = ids.find((id) => id === request.params.modelId) ?? dynamicIds.find((id) => id === request.params.modelId) ?? acceptedBareVariants.find((id) => id === request.params.modelId);
       if (request.params.modelId === process.env.REJECT_MODEL) {
         send({ jsonrpc: "2.0", id: request.id, error: { code: -32000, message: "Max temporarily unavailable" } });
-      } else if (ids.includes(request.params.modelId)) {
-        currentModelId = request.params.modelId;
+      } else if (modelId) {
+        currentModelId = modelId;
         send({ jsonrpc: "2.0", id: request.id, result: {} });
       } else send({ jsonrpc: "2.0", id: request.id, error: { code: -32602, message: "Invalid model" } });
     } else if (request.method === "session/prompt") {
+      if (process.env.CANCEL_RECOVERY) {
+        const first = request.params.prompt[0]?.text === "stuck";
+        if (process.env.CANCEL_RECOVERY_QUEUE) {
+          send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "native-1", update: {
+            sessionUpdate: "session_info_update",
+            _meta: { trae: { queueStatus: { state: "queued", position: first ? 5 : 2 } } },
+          } } });
+        }
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "native-1", update: {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: first ? "Finished native work" : JSON.stringify({ currentModelId, mode: modes.currentModeId }) },
+        } } });
+        if (first) activePrompt = request;
+        else send({ jsonrpc: "2.0", id: request.id, result: { stopReason: "end_turn" } });
+        continue;
+      }
       if (process.env.SUBAGENT_LIVE) {
         for (const frame of JSON.parse(process.env.SUBAGENT_LIVE)) send(frame);
         send({ jsonrpc: "2.0", id: request.id, result: { stopReason: "end_turn" } });
@@ -254,13 +309,19 @@ process.stdin.on("data", (chunk) => {
           const initialized = await fetch(questionServerUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: "mcp-init", method: "initialize" }) });
           if (!(await initialized.json()).result.instructions?.includes("paseo_questions")) throw new Error("Missing MCP question instructions");
           if (process.env.QUESTION_PERMISSION_MODE && modes.currentModeId !== process.env.QUESTION_PERMISSION_MODE) throw new Error("Question changed the native permission mode");
-          const reply = await fetch(questionServerUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+          const pendingReply = fetch(questionServerUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
             jsonrpc: "2.0", id: "mcp-question", method: "tools/call", params: { name: "AskUserQuestion", arguments: { questions: [
               { header: "Season", question: "Which season?", options: [{ label: "春天", description: "Flowers" }, { label: "秋天" }], allowOther: false },
               { header: "Activities", question: "What to do?", options: [{ label: "Hiking" }, { label: "Reading" }], multiSelect: true },
             ] } },
           }) });
-          const result = await reply.json();
+          if (process.env.MCP_QUESTION_DETACH) {
+            await new Promise((resolve) => setTimeout(resolve, 30));
+            await fetch(questionServerUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+              jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "mcp-question" },
+            }) });
+          }
+          const result = await (await pendingReply).json();
           send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "native-1", update: {
             sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(result.result) },
           } } });
@@ -342,6 +403,11 @@ process.stdin.on("data", (chunk) => {
     } else if (request.method === "session/cancel") {
       cancelCount += 1;
     } else if (request.method === "session/close") {
+      if (process.env.CANCEL_RECOVERY_CLOSE_HANG) continue;
+      if (process.env.CANCEL_RECOVERY && activePrompt) {
+        send({ jsonrpc: "2.0", id: activePrompt.id, result: { stopReason: "cancelled" } });
+        activePrompt = null;
+      }
       send({ jsonrpc: "2.0", id: request.id, result: {} });
     }
   }
@@ -349,6 +415,182 @@ process.stdin.on("data", (chunk) => {
 `;
 
 describe("TRAE queue-status provider", () => {
+  it("settles the old queue card during cancel recovery and gives the recovered prompt its own card", async () => {
+    const { connection, events } = await contextProvider({
+      CANCEL_RECOVERY: "1",
+      CANCEL_RECOVERY_QUEUE: "1",
+      HISTORY_UPDATES: JSON.stringify([
+        {
+          sessionUpdate: "session_info_update",
+          _meta: { trae: { queueStatus: { state: "queued", position: 99 } } },
+        },
+      ]),
+    });
+    try {
+      await connection.send(openInput());
+      await waitForEvent(events, (event) => event.type === "session.ready");
+      await connection.send(promptInput("queue-stuck", "stuck", "auto"));
+      await expect.poll(() => queueEvents(events).length).toBe(1);
+      const initial = queueEvents(events)[0];
+      expect(initial).toMatchObject({
+        item: { data: { state: "queued", position: 5, active: true } },
+      });
+      await connection.send(promptInput("queue-recovered", "continue", "auto"));
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.turn" &&
+          event.turnId === "acp:queue-recovered" &&
+          event.state === "completed",
+      );
+      const snapshots = queueEvents(events);
+      expect(snapshots).toHaveLength(4);
+      expect(snapshots[1]).toMatchObject({
+        item: { id: initial.item.id, data: { state: "canceled", position: null, active: false } },
+      });
+      expect(snapshots[2].item.id).not.toBe(initial.item.id);
+      expect(snapshots[2]).toMatchObject({
+        item: { data: { state: "queued", position: 2, active: true } },
+      });
+      expect(snapshots[3]).toMatchObject({
+        item: {
+          id: snapshots[2].item.id,
+          data: { state: "completed", position: null, active: false },
+        },
+      });
+      const canceledIndex = events.findIndex(
+        (event) =>
+          event.type === "session.turn" &&
+          event.turnId === "acp:queue-stuck" &&
+          event.state === "canceled",
+      );
+      const recoveredStartIndex = events.findIndex(
+        (event) =>
+          event.type === "session.turn" &&
+          event.turnId === "acp:queue-recovered" &&
+          event.state === "started",
+      );
+      const completedIndex = events.findIndex(
+        (event) =>
+          event.type === "session.turn" &&
+          event.turnId === "acp:queue-recovered" &&
+          event.state === "completed",
+      );
+      expect(events.indexOf(snapshots[1])).toBeLessThan(canceledIndex);
+      expect(canceledIndex).toBeLessThan(recoveredStartIndex);
+      expect(events.indexOf(snapshots[2])).toBeGreaterThan(recoveredStartIndex);
+      expect(events.indexOf(snapshots[3])).toBeLessThan(completedIndex);
+      expect(events.some((event) => event.type === "session.runtime_failed")).toBe(false);
+    } finally {
+      await connection.close();
+    }
+  }, 10_000);
+
+  it("fails a stuck transport within the close deadline when native close also hangs", async () => {
+    const { connection, events } = await contextProvider({
+      CANCEL_RECOVERY: "1",
+      CANCEL_RECOVERY_CLOSE_HANG: "1",
+    });
+    try {
+      await connection.send(openInput());
+      await waitForEvent(events, (event) => event.type === "session.ready");
+      await connection.send(promptInput("first", "stuck", "auto"));
+      await waitForEvent(
+        events,
+        (event) => event.type === "timeline.item" && event.item.type === "assistant_message",
+      );
+      await connection.send(promptInput("second", "continue", "auto"));
+      await expect
+        .poll(() => events.some((event) => event.type === "session.runtime_failed"), {
+          timeout: 4_000,
+        })
+        .toBe(true);
+      expect(
+        events.filter((event) => event.type === "session.turn" && event.state === "completed"),
+      ).toEqual([]);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it("recovers a stuck prompt before admitting the next message without duplicating history", async () => {
+    const root = await mkdtemp(join(tmpdir(), "trae-cancel-recovery-"));
+    const log = join(root, "wire.jsonl");
+    const registration = createTraeQueueStatusProvider(
+      {
+        command: process.execPath,
+        args: ["-e", FAKE_TRAE_ACP],
+        env: {
+          ...process.env,
+          CANCEL_RECOVERY: "1",
+          STARTUP_LOG: log,
+          HISTORY_UPDATES: JSON.stringify([
+            {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "DUPLICATE HISTORY" },
+            },
+          ]),
+        },
+      },
+      null,
+    );
+    const connection = await registration.connect({
+      versions: [1],
+      capabilities: ["prompt.message", "session.persistence", "session.configure"],
+    });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      const input = openInput();
+      input.config.model = "alpha";
+      input.config.thinkingOption = "high";
+      input.config.mode = "bypass_permissions";
+      await connection.send(input);
+      await waitForEvent(events, (event) => event.type === "session.ready");
+      await connection.send(promptInput("first", "stuck", "auto"));
+      await waitForEvent(
+        events,
+        (event) => event.type === "timeline.item" && event.item.type === "assistant_message",
+      );
+      await connection.send(promptInput("second", "continue", "auto"));
+      await waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.turn" &&
+          event.turnId === "acp:second" &&
+          event.state === "completed",
+      );
+      expect(
+        events.filter((event) => event.type === "session.turn" && event.turnId === "acp:first"),
+      ).toMatchObject([{ state: "started" }, { state: "canceled" }]);
+      expect(events.some((event) => event.type === "session.runtime_failed")).toBe(false);
+      expect(JSON.stringify(events)).not.toContain("DUPLICATE HISTORY");
+      const assistant = events.filter(
+        (event) => event.type === "timeline.item" && event.item.type === "assistant_message",
+      );
+      expect(assistant.at(-1)).toMatchObject({
+        item: {
+          text: JSON.stringify({ currentModelId: "alpha/high", mode: "bypass_permissions" }),
+        },
+      });
+      const requests = (await readFile(log, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line).request);
+      expect(
+        requests
+          .filter((request) => request.method === "session/prompt")
+          .map((request) => request.params.prompt[0].text),
+      ).toEqual(["stuck", "continue"]);
+      expect(requests.filter((request) => request.method === "session/load")).toMatchObject([
+        { params: { sessionId: "native-1", cwd: input.config.cwd, mcpServers: [] } },
+      ]);
+    } finally {
+      await connection.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("lists later pages after empty and internal sessions, and searches before applying the limit", async () => {
     const registration = createTraeQueueStatusProvider(
       {
@@ -505,7 +747,7 @@ describe("TRAE queue-status provider", () => {
       if (openedB?.type !== "session.opened") throw new Error("Missing B session");
       expect(openedB.persistence).toEqual({
         version: 2,
-        data: { sessionId: "native-1", workspaceCwd: b },
+        data: { sessionId: "native-1", workspaceCwd: await canonicalSessionCwd(b) },
       });
       expect(openedB.persistence).not.toEqual(persistenceA);
       expect(openedB.cwd).toBe(b);
@@ -775,10 +1017,10 @@ describe("TRAE queue-status provider", () => {
         expect.objectContaining({
           type: "tool_call",
           callId: "tool-1",
-          name: "Read logs",
+          name: "shell",
           status: "completed",
           error: null,
-          detail: { type: "unknown", input: { command: "cat alarm.log" }, output: "All clear" },
+          detail: { type: "shell", command: "cat alarm.log", output: "All clear" },
         }),
         expect.objectContaining({
           type: "todo",
@@ -1295,6 +1537,50 @@ describe("TRAE queue-status provider", () => {
     },
   );
 
+  it("delivers a late MCP answer through the provider and preserves failed submissions for retry", async () => {
+    const followups = {
+      submit: vi.fn().mockRejectedValueOnce(new Error("Offline")).mockResolvedValueOnce(undefined),
+      cancel: vi.fn(),
+    };
+    const { connection, events } = await questionProvider(
+      { MCP_QUESTION_MODE: "1", MCP_QUESTION_DETACH: "1" },
+      followups,
+    );
+    try {
+      const question = await waitForEvent(events, (event) => event.type === "session.permission");
+      if (question.type !== "session.permission") throw new Error("Missing question");
+      await waitForEvent(
+        events,
+        (event) => event.type === "session.turn" && event.state === "completed",
+      );
+      expect(events.filter((event) => event.type === "session.permission_resolved")).toHaveLength(
+        0,
+      );
+      const response = {
+        ...questionAnswer({ Season: "秋天", Activities: "Reading" }),
+        permissionId: question.request.id,
+      };
+      await expect(connection.send(response)).rejects.toThrow("Offline");
+      expect(events.filter((event) => event.type === "session.permission_resolved")).toHaveLength(
+        0,
+      );
+      await connection.send(response);
+      expect(followups.submit).toHaveBeenCalledTimes(2);
+      expect(followups.submit).toHaveBeenLastCalledWith({
+        permissionId: question.request.id,
+        sessionId: "session-1",
+        input: question.request.input,
+        answers: { Season: "秋天", Activities: "Reading" },
+      });
+      expect(events.filter((event) => event.type === "session.permission_resolved")).toHaveLength(
+        1,
+      );
+      expect(followups.cancel).toHaveBeenCalledWith(question.request.id);
+    } finally {
+      await connection.close();
+    }
+  });
+
   it.each(["dismiss", "interrupt"])("cancels a plugin MCP question on %s", async (action) => {
     const { connection, events } = await questionProvider({ MCP_QUESTION_MODE: "1" });
     try {
@@ -1349,9 +1635,9 @@ describe("TRAE queue-status provider", () => {
         (event) => event.type === "session.permission",
       );
       if (questionEvent.type !== "session.permission") throw new Error("Missing question");
-      expect(() => tool.respond(questionEvent.request.id, "second", { behavior: "deny" })).toThrow(
-        "Unknown Paseo question",
-      );
+      await expect(
+        tool.respond(questionEvent.request.id, "second", { behavior: "deny" }),
+      ).rejects.toThrow("Unknown Paseo question");
       tool.release("first");
       expect(await (await pending).json()).toMatchObject({ result: { isError: true } });
       expect((await questionRpc(first.url, "ping")).status).toBe(404);
@@ -1500,23 +1786,35 @@ describe("TRAE queue-status provider", () => {
   });
 
   it.skipIf(process.platform === "win32")(
-    "uses a scanned binary for ACP and model load discovery without PATH",
+    "uses a scanned binary and joins ACP display names to load, quota and context variants",
     async () => {
       const home = await mkdtemp(join(tmpdir(), "trae scanned binary "));
       await mkdir(join(home, ".local/bin"), { recursive: true });
       const calls = join(home, "calls.jsonl");
+      const setModels = join(home, "set-models.log");
       const binary = join(home, ".local/bin/traecli");
       await writeFile(
         binary,
         `#!${process.execPath}\nconst fs = require("node:fs");
 fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + "\\n");
 if (process.argv[2] === "models") {
-  process.stdout.write(JSON.stringify([{ config_name: "alder", name: "Alder", _meta: { trae: { load: { percent: 88 } } } }]));
+  process.stdout.write(JSON.stringify([
+    { config_name: "alpha", name: "Alpha", _meta: { trae: { load: { percent: 88 } } } },
+    { config_name: "Bare-Max-Fixture", backend_model: "Bare-Max-Fixture__dev", name: "Bare-Max-Label", _meta: { trae: { supportsMaxMode: true, contextWindow: 256000, maxContextWindow: 1000000, load: { percent: 8 } } } },
+  ]));
 } else { ${FAKE_TRAE_ACP} }`,
         { mode: 0o755 },
       );
       const registration = createTraeQueueStatusProvider({
-        env: { ...process.env, HOME: home, PATH: "", TRAECLI_BIN: "" },
+        env: {
+          ...process.env,
+          HOME: home,
+          PATH: "",
+          TRAECLI_BIN: "",
+          DISPLAY_MODEL_OPTIONS: "1",
+          ULTRAFAST_MODEL: "1",
+          SET_MODEL_LOG: setModels,
+        },
       });
       const connection = await registration.connect({
         versions: [1],
@@ -1530,7 +1828,7 @@ if (process.argv[2] === "models") {
         expect(catalog).toMatchObject({
           catalog: {
             models: expect.arrayContaining([
-              expect.objectContaining({ id: "alder", label: "Alder 🟢 88%" }),
+              expect.objectContaining({ id: "alpha", label: "Alpha 🟢 88%" }),
             ]),
           },
         });
@@ -1538,13 +1836,85 @@ if (process.argv[2] === "models") {
         await waitForEvent(events, (event) => event.type === "session.ready");
         expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
           config: {
-            model: "alder",
+            model: "alpha",
             thinkingOption: "high",
+            settings: [expect.objectContaining({ id: "trae_context_mode", value: "standard" })],
             models: expect.arrayContaining([
-              expect.objectContaining({ id: "alder", label: "Alder 🟢 88%" }),
+              expect.objectContaining({ id: "alpha", label: "Alpha 🟢 88%" }),
             ]),
           },
         });
+        await connection.send({
+          type: "session.configure",
+          requestId: "display-model-max",
+          sessionId: "session-1",
+          changes: { model: "Alpha", settings: { trae_context_mode: "max" } },
+        });
+        const outcome = await waitForEvent(
+          events,
+          (event) =>
+            (event.type === "request.completed" || event.type === "request.failed") &&
+            event.requestId === "display-model-max",
+        );
+        expect(outcome.type).toBe("request.completed");
+        expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
+          config: {
+            model: "alpha",
+            thinkingOption: "high",
+            settings: [expect.objectContaining({ id: "trae_context_mode", value: "max" })],
+          },
+        });
+        await connection.send({
+          type: "session.configure",
+          requestId: "ultrafast-max",
+          sessionId: "session-1",
+          changes: { model: "Bare-Max-Fixture", settings: { trae_context_mode: "max" } },
+        });
+        expect(
+          await waitForEvent(
+            events,
+            (event) =>
+              (event.type === "request.completed" || event.type === "request.failed") &&
+              event.requestId === "ultrafast-max",
+          ),
+        ).toMatchObject({ type: "request.completed" });
+        expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
+          config: {
+            model: "Bare-Max-Fixture",
+            thinkingOptions: [],
+            settings: [
+              expect.objectContaining({
+                id: "trae_context_mode",
+                value: "max",
+                options: [
+                  { value: "standard", label: "Standard" },
+                  { value: "max", label: "Max" },
+                ],
+              }),
+            ],
+          },
+        });
+        await connection.send({
+          type: "session.configure",
+          requestId: "ultrafast-standard",
+          sessionId: "session-1",
+          changes: { settings: { trae_context_mode: "standard" } },
+        });
+        expect(
+          await waitForEvent(
+            events,
+            (event) =>
+              (event.type === "request.completed" || event.type === "request.failed") &&
+              event.requestId === "ultrafast-standard",
+          ),
+        ).toMatchObject({ type: "request.completed" });
+        expect((await readFile(setModels, "utf8")).trim().split("\n")).toEqual([
+          "alpha/high",
+          "alpha/max/high",
+          "Bare-Max-Fixture__max",
+          "Bare-Max-Fixture__max",
+          "Bare-Max-Fixture__dev",
+        ]);
         const invocations = (await readFile(calls, "utf8"))
           .trim()
           .split("\n")
@@ -1561,8 +1931,8 @@ if (process.argv[2] === "models") {
   it("shows ACP quota metadata in both the catalog and session without changing model routing", async () => {
     const { connection, events } = await contextProvider({ QUOTA_MODEL: "true" });
     const router = {
-      id: "quota-model",
-      label: "quota-model 🔴 257% · 周剩余 0%",
+      id: "quota-model-fixture",
+      label: "quota-model-fixture 🔴 257% · 周剩余 0%",
       description: "",
     };
     try {
@@ -1578,7 +1948,7 @@ if (process.argv[2] === "models") {
         requestId: "quota-max",
         sessionId: "session-1",
         changes: {
-          model: "quota-model",
+          model: "quota-model-fixture",
           thinkingOption: "high",
           settings: { trae_context_mode: "max" },
         },
@@ -1592,7 +1962,7 @@ if (process.argv[2] === "models") {
       expect(outcome.type).toBe("request.completed");
       expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
         config: {
-          model: "quota-model",
+          model: "quota-model-fixture",
           thinkingOption: "high",
           settings: [{ id: "trae_context_mode", value: "max" }],
           models: expect.arrayContaining([expect.objectContaining(router)]),
@@ -1688,11 +2058,11 @@ if (process.argv[2] === "models") {
         events,
         (event) =>
           event.type === "session.config" &&
-          event.config.models.some((model) => model.label === "Alder 🟢 99%"),
+          event.config.models.some((model) => model.label === "Alpha 🟢 99%"),
       );
       expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
         config: {
-          model: "alder",
+          model: "alpha",
           mode: "bypass_permissions",
           thinkingOption: "high",
           settings: [{ id: "trae_context_mode", value: "max" }],
@@ -1703,7 +2073,7 @@ if (process.argv[2] === "models") {
         events,
         (event) =>
           event.type === "session.config" &&
-          event.config.models.some((model) => model.label === "Alder 🟡 150%"),
+          event.config.models.some((model) => model.label === "Alpha 🟡 150%"),
       );
       await connection.send({ type: "catalog", requestId: "updated-catalog" });
       expect(
@@ -1714,8 +2084,8 @@ if (process.argv[2] === "models") {
       ).toMatchObject({
         catalog: {
           models: [
-            { id: "alder", label: "Alder 🟡 150%" },
-            { id: "fixed-model", label: "Fixed Model 🟡 140%" },
+            { id: "alpha", label: "Alpha 🟡 150%" },
+            { id: "Fixed-Reasoning-Fixture", label: "Fixed-Reasoning 🟡 140%" },
           ],
         },
       });
@@ -1758,8 +2128,8 @@ if (process.argv[2] === "models") {
           { timeout: 2_000 },
         )
         .toBe(true);
-      expect(fixture.refresh.apply([{ id: "alder", label: "Alder" }])).toMatchObject([
-        { label: "Alder 🔴 214%" },
+      expect(fixture.refresh.apply([{ id: "alpha", label: "Alpha" }])).toMatchObject([
+        { label: "Alpha 🔴 214%" },
       ]);
       await fixture.write(151);
       let updates = 0;
@@ -1795,24 +2165,24 @@ if (process.argv[2] === "models") {
       await fixture.refresh.refresh();
       const models = [
         {
-          id: "quota-model",
-          label: "quota-model",
+          id: "quota-model-fixture",
+          label: "quota-model-fixture",
           thinkingOptions: [{ id: "high", label: "High" }],
         },
       ];
       expect(fixture.refresh.apply(models)).toEqual([
-        { ...models[0], label: "quota-model 🔴 257% · 周剩余 0%" },
+        { ...models[0], label: "quota-model-fixture 🔴 257% · 周剩余 0%" },
       ]);
       await fixture.quota(65);
       const unsubscribe = fixture.refresh.subscribe(() => {});
       try {
         await expect
           .poll(() => fixture.refresh.apply(models)[0].label, { timeout: 2_000 })
-          .toBe("quota-model 🔴 257% · 周剩余 65%");
+          .toBe("quota-model-fixture 🔴 257% · 周剩余 65%");
       } finally {
         unsubscribe();
       }
-      expect(models[0].label).toBe("quota-model");
+      expect(models[0].label).toBe("quota-model-fixture");
     } finally {
       await fixture.close();
     }
@@ -1821,8 +2191,8 @@ if (process.argv[2] === "models") {
   it("shows the same model load labels in the catalog and session after model/context changes", async () => {
     const { connection, events } = await contextProvider();
     const expectedModels = [
-      { id: "alder", label: "Alder 🔴 214%", description: "" },
-      { id: "fixed-model", label: "Fixed Model 🟡 140%", description: "" },
+      { id: "alpha", label: "Alpha 🔴 214%", description: "" },
+      { id: "Fixed-Reasoning-Fixture", label: "Fixed-Reasoning 🟡 140%", description: "" },
     ];
     try {
       await connection.send({ type: "catalog", requestId: "catalog" });
@@ -1832,7 +2202,7 @@ if (process.argv[2] === "models") {
       await connection.send(openInput());
       await waitForEvent(events, (event) => event.type === "session.ready");
       expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
-        config: { model: "alder", models: expectedModels },
+        config: { model: "alpha", models: expectedModels },
       });
       const configure = async (
         requestId: string,
@@ -1856,7 +2226,7 @@ if (process.argv[2] === "models") {
         });
       };
       await configure("max-load", { settings: { trae_context_mode: "max" } });
-      await configure("fixed-load", { model: "fixed-model" });
+      await configure("seed-load", { model: "Fixed-Reasoning-Fixture" });
     } finally {
       await connection.close();
     }
@@ -2017,13 +2387,13 @@ if (process.argv[2] === "models") {
       await connection.close();
     }
   });
-  it("opens Fixed Model with a stale GPT thinking level and publishes no thinking selector", async () => {
+  it("opens Fixed-Reasoning with a stale GPT thinking level and publishes no thinking selector", async () => {
     const { connection, events } = await contextProvider();
     try {
       const input = openInput();
       await connection.send({
         ...input,
-        config: { ...input.config, model: "fixed-model", thinkingOption: "high" },
+        config: { ...input.config, model: "Fixed-Reasoning-Fixture", thinkingOption: "high" },
       });
       const outcome = await waitForEvent(
         events,
@@ -2032,7 +2402,7 @@ if (process.argv[2] === "models") {
       expect(outcome).toMatchObject({ type: "session.ready" });
       expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
         config: {
-          model: "fixed-model",
+          model: "Fixed-Reasoning-Fixture",
           thinkingOption: undefined,
           thinkingOptions: [],
         },
@@ -2043,13 +2413,13 @@ if (process.argv[2] === "models") {
   });
 
   it.each([false, true])(
-    "starts fixed model immediately with inherited GPT Max and thinking settings (restore=%s)",
+    "starts Seed immediately with inherited GPT Max and thinking settings (restore=%s)",
     async (restore) => {
       const { connection, events } = await contextProvider(
-        restore ? { INITIAL_MODEL: "fixed-model" } : {},
+        restore ? { INITIAL_MODEL: "Fixed-Reasoning-Fixture" } : {},
       );
       try {
-        const sessionId = restore ? "fixed-restored" : "fixed-new";
+        const sessionId = restore ? "seed-restored" : "seed-new";
         const input = { ...openInput(), sessionId };
         // No catalog discovery or settings refresh before opening the session.
         await connection.send({
@@ -2057,7 +2427,7 @@ if (process.argv[2] === "models") {
           ...(restore ? { persistence: { version: 1, data: { sessionId: "native-1" } } } : {}),
           config: {
             ...input.config,
-            model: "fixed-model",
+            model: "Fixed-Reasoning-Fixture",
             thinkingOption: "high",
             settings: { trae_context_mode: "max" },
           },
@@ -2069,13 +2439,13 @@ if (process.argv[2] === "models") {
         expect(outcome).toMatchObject({ type: "session.ready" });
         expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
           config: {
-            model: "fixed-model",
+            model: "Fixed-Reasoning-Fixture",
             thinkingOption: undefined,
             thinkingOptions: [],
             settings: [{ id: "trae_context_mode", value: "standard" }],
           },
         });
-        await connection.send({ ...promptInput("fixed-first", "hello", "auto"), sessionId });
+        await connection.send({ ...promptInput("seed-first", "hello", "auto"), sessionId });
         expect(
           await waitForEvent(
             events,
@@ -2090,17 +2460,19 @@ if (process.argv[2] === "models") {
     },
   );
 
-  it("still rejects unsupported Max selected explicitly after fixed model has opened", async () => {
-    const { connection, events } = await contextProvider({ INITIAL_MODEL: "fixed-model" });
+  it("still rejects unsupported Max selected explicitly after Seed has opened", async () => {
+    const { connection, events } = await contextProvider({
+      INITIAL_MODEL: "Fixed-Reasoning-Fixture",
+    });
     try {
       const input = openInput();
       await connection.send({
         ...input,
-        config: { ...input.config, model: "fixed-model" },
+        config: { ...input.config, model: "Fixed-Reasoning-Fixture" },
       });
       await waitForEvent(events, (event) => event.type === "session.ready");
       expect(
-        await configurePlan(connection, events, "unsupported-fixed-max", {
+        await configurePlan(connection, events, "unsupported-seed-max", {
           settings: { trae_context_mode: "max" },
         }),
       ).toMatchObject({
@@ -2110,18 +2482,19 @@ if (process.argv[2] === "models") {
         },
       });
       expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
-        config: { model: "fixed-model", settings: [{ value: "standard" }] },
+        config: { model: "Fixed-Reasoning-Fixture", settings: [{ value: "standard" }] },
       });
     } finally {
       await connection.close();
     }
   });
 
-  it("honors native Max support for fixed-reasoning models during startup", async () => {
+  it("honors native Max support during startup for fixed-reasoning models", async () => {
     const model = {
-      id: "fixed-model",
-      name: "Fixed Model",
-      nativeIds: ["fixed-model", "fixed-model/max"],
+      id: "Fixed-Reasoning-Fixture",
+      name: "Fixed-Reasoning",
+      _meta: { trae: { supportsMaxMode: true } },
+      nativeIds: ["Fixed-Reasoning-Fixture", "Fixed-Reasoning-Fixture/max"],
     };
     const { connection, events } = await contextProvider({
       MODEL_FIXTURE: JSON.stringify([model]),
@@ -2151,6 +2524,105 @@ if (process.argv[2] === "models") {
     }
   });
 
+  it("allows an existing session to switch to a model added after the session opened", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "trae-catalog-refresh-"));
+    const fixtureFile = join(directory, "models.json");
+    const setModelLog = join(directory, "set-model.log");
+    const initialModel = {
+      id: "fixture-flash",
+      name: "Fixture-Flash",
+      _meta: { trae: { supportsMaxMode: true } },
+      nativeIds: [
+        "fixture-flash/low",
+        "fixture-flash/medium",
+        "fixture-flash/high",
+        "fixture-flash/max/low",
+        "fixture-flash/max/medium",
+        "fixture-flash/max/high",
+      ],
+    };
+    const addedModel = {
+      id: "fixture-flash-1214",
+      name: "Fixture-Flash-1214",
+      _meta: { trae: { supportsMaxMode: true } },
+      nativeIds: [
+        "fixture-flash-1214/low",
+        "fixture-flash-1214/medium",
+        "fixture-flash-1214/high",
+        "fixture-flash-1214/max",
+        "fixture-flash-1214/max/low",
+        "fixture-flash-1214/max/medium",
+        "fixture-flash-1214/max/high",
+        "fixture-flash-1214/max/max",
+      ],
+    };
+    await writeFile(fixtureFile, JSON.stringify([initialModel]));
+    const { connection, events } = await contextProvider({
+      MODEL_FIXTURE_FILE: fixtureFile,
+      DISPLAY_MODEL_OPTIONS: "1",
+      INITIAL_MODEL: "fixture-flash/max/high",
+      SET_MODEL_LOG: setModelLog,
+    });
+    try {
+      await connection.send(openInput());
+      await waitForEvent(events, (event) => event.type === "session.ready");
+
+      // Account-wide catalog later gains a new model and is refreshed via discovery.
+      await writeFile(fixtureFile, JSON.stringify([initialModel, addedModel]));
+      await connection.send({ type: "catalog", requestId: "catalog-after-release" });
+      expect(
+        await waitForEvent(
+          events,
+          (event) => event.type === "catalog" && event.requestId === "catalog-after-release",
+        ),
+      ).toMatchObject({
+        catalog: {
+          models: expect.arrayContaining([
+            expect.objectContaining({
+              id: "fixture-flash-1214",
+              thinkingOptions: expect.arrayContaining([
+                { id: "high", label: "High" },
+                { id: "max", label: "Max" },
+              ]),
+            }),
+          ]),
+        },
+      });
+
+      // The already-open session switches to the newly discovered model without failing locally.
+      expect(
+        await configurePlan(connection, events, "switch-new-model", {
+          model: "fixture-flash-1214",
+          thinkingOption: "high",
+          settings: { trae_context_mode: "max" },
+        }),
+      ).toMatchObject({ type: "request.completed", requestId: "switch-new-model" });
+      expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
+        config: {
+          model: "fixture-flash-1214",
+          thinkingOption: "high",
+          thinkingOptions: expect.arrayContaining([{ id: "max", label: "Max" }]),
+          settings: [{ id: "trae_context_mode", value: "max" }],
+        },
+      });
+
+      expect(
+        await configurePlan(connection, events, "switch-new-thinking", {
+          thinkingOption: "max",
+        }),
+      ).toMatchObject({ type: "request.completed", requestId: "switch-new-thinking" });
+      expect((await readFile(setModelLog, "utf8")).trim().split("\n")).toContain(
+        "fixture-flash-1214/max/high",
+      );
+      expect((await readFile(setModelLog, "utf8")).trim().split("\n")).toContain(
+        "fixture-flash-1214/max/max",
+      );
+    } finally {
+      await connection.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it.each([{}, { NO_MAX: "true" }])(
     "publishes per-model thinking choices instead of inheriting GPT choices (%j)",
     async (env) => {
@@ -2164,7 +2636,7 @@ if (process.argv[2] === "models") {
             defaultThinkingOption: undefined,
             models: [
               {
-                id: "alder",
+                id: "alpha",
                 thinkingOptions: [
                   { id: "low", label: "Low" },
                   { id: "high", label: "High" },
@@ -2172,7 +2644,7 @@ if (process.argv[2] === "models") {
                 defaultThinkingOptionId: "high",
               },
               {
-                id: "fixed-model",
+                id: "Fixed-Reasoning-Fixture",
                 thinkingOptions: [],
                 defaultThinkingOptionId: undefined,
               },
@@ -2185,32 +2657,36 @@ if (process.argv[2] === "models") {
     },
   );
 
-  it("clears a stale thinking level when switching to fixed model and restores GPT controls", async () => {
+  it("clears a stale thinking level when switching to Seed and restores GPT controls", async () => {
     const { connection, events } = await contextProvider();
     try {
       await connection.send(openInput());
       await waitForEvent(events, (event) => event.type === "session.ready");
       await connection.send({
         type: "session.configure",
-        requestId: "fixed",
+        requestId: "seed",
         sessionId: "session-1",
-        changes: { model: "fixed-model", thinkingOption: "high" },
+        changes: { model: "Fixed-Reasoning-Fixture", thinkingOption: "high" },
       });
-      const fixeded = await waitForEvent(
+      const seeded = await waitForEvent(
         events,
         (event) =>
           (event.type === "request.completed" || event.type === "request.failed") &&
-          event.requestId === "fixed",
+          event.requestId === "seed",
       );
-      expect(fixeded).toMatchObject({ type: "request.completed" });
+      expect(seeded).toMatchObject({ type: "request.completed" });
       expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
-        config: { model: "fixed-model", thinkingOption: undefined, thinkingOptions: [] },
+        config: {
+          model: "Fixed-Reasoning-Fixture",
+          thinkingOption: undefined,
+          thinkingOptions: [],
+        },
       });
       await connection.send({
         type: "session.configure",
         requestId: "gpt",
         sessionId: "session-1",
-        changes: { model: "alder", thinkingOption: "high", settings: { trae_context_mode: "max" } },
+        changes: { model: "alpha", thinkingOption: "high", settings: { trae_context_mode: "max" } },
       });
       const gpt = await waitForEvent(
         events,
@@ -2221,7 +2697,7 @@ if (process.argv[2] === "models") {
       expect(gpt).toMatchObject({ type: "request.completed" });
       expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
         config: {
-          model: "alder",
+          model: "alpha",
           thinkingOption: "high",
           thinkingOptions: [{ id: "low" }, { id: "high" }],
           settings: [{ value: "max" }],
@@ -2233,12 +2709,14 @@ if (process.argv[2] === "models") {
   });
 
   it("reopens a fixed-reasoning model with a persisted GPT thinking selection", async () => {
-    const { connection, events } = await contextProvider({ INITIAL_MODEL: "fixed-model" });
+    const { connection, events } = await contextProvider({
+      INITIAL_MODEL: "Fixed-Reasoning-Fixture",
+    });
     try {
       const input = openInput();
       await connection.send({
         ...input,
-        config: { ...input.config, model: "fixed-model", thinkingOption: "high" },
+        config: { ...input.config, model: "Fixed-Reasoning-Fixture", thinkingOption: "high" },
       });
       const outcome = await waitForEvent(
         events,
@@ -2246,7 +2724,11 @@ if (process.argv[2] === "models") {
       );
       expect(outcome).toMatchObject({ type: "session.ready" });
       expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
-        config: { model: "fixed-model", thinkingOption: undefined, thinkingOptions: [] },
+        config: {
+          model: "Fixed-Reasoning-Fixture",
+          thinkingOption: undefined,
+          thinkingOptions: [],
+        },
       });
     } finally {
       await connection.close();
@@ -2316,7 +2798,7 @@ if (process.argv[2] === "models") {
         await connection.send({
           ...input,
           ...(resume ? { persistence: { version: 1, data: { sessionId: "native-1" } } } : {}),
-          config: { ...input.config, model: "alder", mode: "auto", thinkingOption: "high" },
+          config: { ...input.config, model: "alpha", mode: "auto", thinkingOption: "high" },
         });
         const outcome = await waitForEvent(
           events,
@@ -2324,7 +2806,7 @@ if (process.argv[2] === "models") {
         );
         expect(outcome).toMatchObject({ type: "session.ready" });
         expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
-          config: { model: "alder", mode: "auto", thinkingOption: "high" },
+          config: { model: "alpha", mode: "auto", thinkingOption: "high" },
         });
         expect(
           await configurePlan(connection, events, "permission", { mode: "default" }),
@@ -2341,7 +2823,7 @@ if (process.argv[2] === "models") {
   it("rolls back config-only permissions when a later configuration change fails", async () => {
     const { connection, events } = await contextProvider({
       NO_MODES: "true",
-      REJECT_MODEL: "alder/max/high",
+      REJECT_MODEL: "alpha/max/high",
     });
     try {
       const input = openInput();
@@ -2426,7 +2908,7 @@ if (process.argv[2] === "models") {
       );
       expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
         config: {
-          model: "alder",
+          model: "alpha",
           thinkingOption: "low",
           settings: [{ id: "trae_context_mode", value: "max" }],
         },
@@ -2451,7 +2933,7 @@ if (process.argv[2] === "models") {
   });
 
   it("keeps Standard committed and the session usable when Max is refused", async () => {
-    const { connection, events } = await contextProvider({ REJECT_MODEL: "alder/max/high" });
+    const { connection, events } = await contextProvider({ REJECT_MODEL: "alpha/max/high" });
     try {
       await connection.send(openInput());
       await waitForEvent(events, (event) => event.type === "session.ready");
@@ -2508,7 +2990,7 @@ if (process.argv[2] === "models") {
   if (process.env.MODELS_ERROR) { process.stderr.write("model list offline"); process.exit(1); }
   process.stdout.write(process.env.STARTUP_MODELS);
 } else {
-  if (process.argv.includes('model="alder"') && !process.env.RETRY_FAILS) delete process.env.STARTUP_ERROR;
+  if (process.argv.includes('model="alpha"') && !process.env.RETRY_FAILS) delete process.env.STARTUP_ERROR;
   ${FAKE_TRAE_ACP}
 }`,
       { mode: 0o755 },
@@ -2527,7 +3009,7 @@ if (process.argv[2] === "models") {
               _meta: { trae: { weeklyQuota: { applies: true, isDepleted: true } } },
             },
             { config_name: "retired", name: "Retired" },
-            { config_name: "alder", name: "Alder" },
+            { config_name: "alpha", name: "Alpha" },
           ],
         ),
       },
@@ -2587,7 +3069,7 @@ if (process.argv[2] === "models") {
       });
       try {
         const input = openInput();
-        input.config.model = "fixed-model";
+        input.config.model = "Fixed-Reasoning-Fixture";
         if (operation === "load") {
           input.persistence = { version: 1, data: { sessionId: "native-1" } };
           input.history = "replay";
@@ -2608,8 +3090,8 @@ if (process.argv[2] === "models") {
           ["session/new", "session/load"].includes(request.method),
         );
         expect(startups).toHaveLength(2);
-        expect(startups[0].args).not.toContain('model="alder"');
-        expect(startups[1].args).toContain('model="alder"');
+        expect(startups[0].args).not.toContain('model="alpha"');
+        expect(startups[1].args).toContain('model="alpha"');
         expect(startups[1].request).toEqual(startups[0].request);
         expect(requests.filter(({ request }) => request.method === "initialize")).toHaveLength(3);
         expect(f.events.some((event) => event.type === "session.runtime_failed")).toBe(false);
@@ -2617,7 +3099,7 @@ if (process.argv[2] === "models") {
           expect(f.events).toContainEqual(
             expect.objectContaining({
               type: "session.config",
-              config: expect.objectContaining({ model: "fixed-model" }),
+              config: expect.objectContaining({ model: "Fixed-Reasoning-Fixture" }),
             }),
           );
         if (operation === "load")
@@ -2703,6 +3185,170 @@ function expectNativePlanning(events: ProviderEvent[], value: string, mode: stri
   expect(latest?.config.settings.some((setting) => setting.id === "plan_mode")).toBe(false);
   expect(latest?.config.modes.some((choice) => choice.id === "plan")).toBe(false);
 }
+
+describe("historical attachment integration", () => {
+  it("restores full native attachments when ACP supplies only one image, keeps their original turn and repeats deterministically", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "trae-attachment-replay-"));
+    await mkdir(join(directory, "sessions"));
+    const at = "2026-11-30T10:00:00.000Z";
+    const row = (type: string, payload: unknown) =>
+      JSON.stringify({ type, payload, timestamp: at }) + "\n";
+    const attachedFile = {
+      type: "uploaded_file",
+      id: "file",
+      fileName: "clip.mp4",
+      mimeType: "video/mp4",
+      size: 42,
+      path: "/daemon/uploads/clip.mp4",
+    };
+    await writeFile(
+      join(directory, "sessions", "native-1.jsonl"),
+      row("session_meta", { id: "native-1" }) +
+        row("event_msg", { type: "task_started", turn_id: "attachment-turn" }) +
+        row("event_msg", {
+          type: "item_completed",
+          turn_id: "attachment-turn",
+          item: { type: "UserMessage", id: "native-user" },
+        }) +
+        row("response_item", {
+          type: "message",
+          role: "user",
+          id: "native-user",
+          content: [
+            { type: "input_text", text: "看图与视频文件" },
+            { type: "input_image", image_url: "data:image/png;base64,cG5n" },
+            { type: "input_image", image_url: "data:image/png;base64,cG5n" },
+            { type: "input_text", text: JSON.stringify(attachedFile) },
+          ],
+        }) +
+        row("event_msg", {
+          type: "item_completed",
+          turn_id: "attachment-turn",
+          item: { type: "AgentMessage", id: "native-reply" },
+        }) +
+        row("event_msg", { type: "task_complete", turn_id: "attachment-turn" }),
+    );
+    const { connection, events } = await contextProvider({
+      TRAECLI_HOME: directory,
+      HISTORY_UPDATES: JSON.stringify([
+        {
+          sessionUpdate: "user_message_chunk",
+          messageId: "native-user",
+          content: { type: "text", text: "看图与视频文件\n" + JSON.stringify(attachedFile) },
+        },
+        {
+          sessionUpdate: "user_message_chunk",
+          messageId: "native-user",
+          content: { type: "image", mimeType: "image/png", data: "cG5n" },
+        },
+        {
+          sessionUpdate: "agent_message_chunk",
+          messageId: "native-reply",
+          content: { type: "text", text: "已收到" },
+        },
+      ]),
+    });
+    const input = {
+      ...openInput(),
+      history: "replay" as const,
+      persistence: { version: 2 as const, data: { sessionId: "native-1" } },
+    };
+    try {
+      await connection.send(input);
+      await waitForEvent(events, (event) => event.type === "session.ready");
+      const sourceRows = () =>
+        events.filter(
+          (event): event is Extract<ProviderEvent, { type: "timeline.item" }> =>
+            event.type === "timeline.item" &&
+            (event.item.type === "user_message" ||
+              event.item.type === "assistant_message" ||
+              (event.item.type === "plugin" && event.item.kind === "trae-history-attachments")),
+        );
+      const rows = sourceRows();
+      expect(rows.map((event) => event.item.type)).toEqual([
+        "user_message",
+        "plugin",
+        "assistant_message",
+      ]);
+      expect(rows[0]).toMatchObject({ timestamp: at, item: { text: "看图与视频文件" } });
+      expect(rows[1]).toMatchObject({
+        timestamp: at,
+        item: {
+          kind: "trae-history-attachments",
+          data: {
+            messageId: "native-user",
+            attachments: [
+              { type: "image", index: 1 },
+              { type: "image", index: 2 },
+              { ...attachedFile, index: 3 },
+            ],
+          },
+        },
+      });
+      const turns = events.filter((event) => event.type === "session.turn");
+      expect(turns).toMatchObject([
+        { turnId: "trae-native:attachment-turn", state: "started" },
+        { turnId: "trae-native:attachment-turn", state: "completed" },
+      ]);
+      await connection.send({
+        type: "session.close",
+        requestId: "close-attachments",
+        sessionId: "session-1",
+      });
+      await waitForEvent(events, (event) => event.type === "session.closed");
+      events.length = 0;
+      await connection.send({ ...input, requestId: "reopen-attachments" });
+      await waitForEvent(events, (event) => event.type === "session.ready");
+      expect(sourceRows()).toEqual(rows);
+    } finally {
+      await connection.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves live attachment sending and user echo on the existing ACP path", async () => {
+    const { connection, events } = await contextProvider();
+    try {
+      await connection.send(openInput());
+      await waitForEvent(events, (event) => event.type === "session.ready");
+      const input = promptInput("live-file", "文件", "auto");
+      if (input.prompt.input.type !== "message") throw new Error("Expected message");
+      input.prompt.input.content.push({
+        type: "uploaded_file",
+        id: "file",
+        fileName: "clip.mp4",
+        mimeType: "video/mp4",
+        size: 42,
+        path: "/daemon/uploads/clip.mp4",
+      });
+      await connection.send(input);
+      await waitForEvent(
+        events,
+        (event) => event.type === "session.prompt_result" && event.clientMessageId === "live-file",
+      );
+      expect(
+        events.some(
+          (event) =>
+            event.type === "timeline.item" &&
+            event.item.type === "plugin" &&
+            event.item.kind === "trae-history-attachments",
+        ),
+      ).toBe(false);
+      expect(
+        events.find(
+          (event) => event.type === "timeline.item" && event.item.type === "user_message",
+        ),
+      ).toMatchObject({
+        item: {
+          clientMessageId: "live-file",
+          text: expect.stringContaining('"type":"uploaded_file"'),
+        },
+      });
+    } finally {
+      await connection.close();
+    }
+  });
+});
 
 function openInput(): Extract<ProviderInput, { type: "session.open" }> {
   return {
@@ -2843,7 +3489,23 @@ describe("provider subagent integration", () => {
   );
 });
 
-async function contextProvider(env: NodeJS.ProcessEnv = {}) {
+type QueueEvent = Extract<ProviderEvent, { type: "timeline.item" }> & {
+  item: Extract<ProviderTimelineItem, { type: "plugin" }>;
+};
+
+function queueEvents(events: ProviderEvent[]): QueueEvent[] {
+  return events.filter(
+    (event): event is QueueEvent =>
+      event.type === "timeline.item" &&
+      event.item.type === "plugin" &&
+      event.item.kind === queueStatusKind,
+  );
+}
+
+async function contextProvider(
+  env: NodeJS.ProcessEnv = {},
+  surfaces?: Parameters<typeof createTraeQueueStatusProvider>[5],
+) {
   const registration = createTraeQueueStatusProvider(
     {
       command: process.execPath,
@@ -2851,6 +3513,10 @@ async function contextProvider(env: NodeJS.ProcessEnv = {}) {
       env: { ...process.env, ...env },
     },
     null,
+    undefined,
+    undefined,
+    undefined,
+    surfaces,
   );
   const connection = await registration.connect({
     versions: [1],
@@ -2869,10 +3535,10 @@ async function modelLoadFixture(intervalMs = 80) {
     writeFile(
       path,
       JSON.stringify([
-        { config_name: "alder", name: "Alder", _meta: { trae: { load: { percent } } } },
+        { config_name: "alpha", name: "Alpha", _meta: { trae: { load: { percent } } } },
         {
-          config_name: "fixed-model",
-          name: "Fixed Model",
+          config_name: "Fixed-Reasoning-Fixture",
+          name: "Fixed-Reasoning",
           _meta: { trae: { load: { percent: 140 } } },
         },
         { name: "Disabled model", _meta: { trae: { load: { percent: 99 } } } },
@@ -2899,7 +3565,7 @@ async function modelLoadFixture(intervalMs = 80) {
         path,
         JSON.stringify([
           {
-            name: "quota-model",
+            name: "quota-model-fixture",
             _meta: {
               trae: {
                 load: { percent: 257 },
@@ -2918,7 +3584,7 @@ async function modelLoadFixture(intervalMs = 80) {
   };
 }
 
-async function questionProvider(env: NodeJS.ProcessEnv = {}) {
+async function questionProvider(env: NodeJS.ProcessEnv = {}, followups?: QuestionFollowupDelivery) {
   const registration = createTraeQueueStatusProvider(
     {
       command: process.execPath,
@@ -2926,6 +3592,9 @@ async function questionProvider(env: NodeJS.ProcessEnv = {}) {
       env: { ...process.env, QUESTION_MODE: "1", ...env },
     },
     null,
+    undefined,
+    undefined,
+    followups,
   );
   const connection = await registration.connect({
     versions: [1],

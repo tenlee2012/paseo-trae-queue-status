@@ -10,6 +10,7 @@ export const turnUsageSchema = z.object({
     .object({
       sessionId: z.string().min(1),
       turnIds: z.array(z.string().min(1)).min(1).max(64),
+      paseoTurnId: z.string().min(1).optional(),
     })
     .optional(),
   inputTokens: z.number().int().nonnegative().nullable(),
@@ -23,6 +24,26 @@ export const turnUsageSchema = z.object({
 });
 
 export type TurnUsageData = z.output<typeof turnUsageSchema>;
+
+const turnUsageTotals = turnUsageSchema.pick({
+  cost: true,
+  inputTokens: true,
+  outputTokens: true,
+  cachedInputTokens: true,
+  cacheCreationInputTokens: true,
+  reasoningOutputTokens: true,
+});
+
+export type TurnUsageTotals = z.output<typeof turnUsageTotals>;
+
+export const getTurnUsage = defineRpc({
+  name: "turns.usage",
+  input: z.object({
+    agentId: z.string().min(1),
+    source: turnUsageSchema.shape.source.unwrap(),
+  }),
+  output: turnUsageTotals.nullable(),
+});
 
 export const getTurnCost = defineRpc({
   name: "turns.cost",

@@ -34,18 +34,13 @@ export const modelPrices = {
   deepseek: {
     models: {
       "deepseek-flash": {
-        name: "DeepSeek V4.1 Flash 1017",
-        canonical_model_id: "deepseek/deepseek-v4.1-flash-1017",
+        name: "DeepSeek Flash Fixture",
+        canonical_model_id: "deepseek/deepseek-flash",
         cost: { input: 0.15, output: 0.6, cache_read: 0.003 },
       },
-      "deepseek-v4-flash": {
-        name: "DeepSeek V4 Flash",
-        canonical_model_id: "deepseek/deepseek-v4.1-flash-1017",
-        cost: { input: 0.15, output: 0.6, cache_read: 0.003 },
-      },
-      "deepseek-v4-pro": {
-        name: "DeepSeek V4 Pro",
-        canonical_model_id: "deepseek/deepseek-v4-pro-0813",
+      "deepseek-chat": {
+        name: "DeepSeek Chat Fixture",
+        canonical_model_id: "deepseek/deepseek-chat",
         cost: { input: 0.66, output: 1.98, cache_read: 0.022 },
       },
     },

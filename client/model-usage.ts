@@ -1,10 +1,9 @@
 import type { ModelStatus } from "../shared/model-status.js";
 import { normalizeUsageModel, type ModelUsageSnapshot } from "../shared/model-usage.js";
+import { formatTokens } from "../shared/format-tokens.js";
 
-const tokenFormatter = new Intl.NumberFormat("en-US", {
-  notation: "compact",
-  maximumFractionDigits: 2,
-});
+export { formatTokens };
+
 const percentFormatter = new Intl.NumberFormat("en-US", {
   style: "percent",
   maximumFractionDigits: 1,
@@ -17,10 +16,6 @@ interface ModelUsageTotals {
   weekCost: number | null;
   todayCachedTokens: number | null;
   weekCachedTokens: number | null;
-}
-
-export function formatTokens(tokens: number): string {
-  return tokenFormatter.format(tokens);
 }
 
 export function formatCost(cost: number | null | undefined): string {

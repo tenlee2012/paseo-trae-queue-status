@@ -2,12 +2,10 @@ import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useMemo } from "react";
 import { Text, View } from "react-native";
-import type { z } from "zod";
-import { queueStatusSchema } from "../shared/queue-status.js";
-
-type QueueStatusData = z.output<typeof queueStatusSchema>;
+import type { QueueStatusData } from "../shared/queue-status.js";
 
 export function QueueStatusCard({ item, theme, layout }: PluginTimelineItemProps<QueueStatusData>) {
+  const { active, message } = item.data;
   const styles = useMemo(
     () => ({
       card: {
@@ -28,17 +26,17 @@ export function QueueStatusCard({ item, theme, layout }: PluginTimelineItemProps
         lineHeight: layout.compact ? 20 : 22,
       },
     }),
-    [item.data.active, layout.compact, theme],
+    [layout.compact, theme],
   );
 
   return (
     <View style={styles.card}>
       <Icon
-        name={item.data.active ? "Hourglass" : "Info"}
+        name={active ? "Hourglass" : "Info"}
         size={layout.compact ? 16 : 18}
-        color={item.data.active ? theme.colors.accent : theme.colors.foregroundMuted}
+        color={active ? theme.colors.accent : theme.colors.foregroundMuted}
       />
-      <Text style={styles.message}>{item.data.message}</Text>
+      <Text style={styles.message}>{message}</Text>
     </View>
   );
 }

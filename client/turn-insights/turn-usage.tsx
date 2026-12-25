@@ -1,8 +1,9 @@
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { Text, View } from "react-native";
-import type { TurnUsageData } from "../shared/turn-usage.js";
+import type { TurnUsageData } from "../../shared/turn-usage.js";
 import { TurnTokenUsage } from "./turn-token-usage.js";
+import { TurnResultCapture } from "./turn-result-capture.js";
 
 const tokenIcon = {
   svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><path fill="currentColor" d="M7.001 1.979c-3.325 0-5.833 1.254-5.833 2.917v3.5c0 1.61 2.325 2.834 5.527 2.912.102.003.204.004.306.004 3.326 0 5.834-1.253 5.834-2.916v-3.5c0-1.663-2.508-2.917-5.834-2.917zm-3.475 1.8C4.445 3.37 5.679 3.146 7 3.146c2.849 0 4.667 1.036 4.667 1.75 0 .362-.457.79-1.191 1.117-.919.408-2.153.633-3.476.633-.093 0-.185-.002-.277-.004-1.262-.03-2.427-.268-3.283-.668-.693-.324-1.106-.727-1.106-1.078 0-.363.456-.79 1.19-1.117zm6.538 5.897a7.15 7.15 0 01-.73.213V7.586c.246-.05.49-.11.73-.182v2.272zM7.293 7.809c.292-.007.584-.023.875-.05v2.326c-.284.03-.577.05-.875.057V7.809zm-4.958.587V6.692c.882.583 2.21.98 3.791 1.09v2.329c-1.029-.08-1.966-.301-2.685-.637-.693-.324-1.106-.728-1.106-1.078zm8.895.672V6.943a4.74 4.74 0 00.438-.255v1.708c0 .212-.159.448-.438.672z"/></svg>',
@@ -89,6 +90,7 @@ export function TurnUsageRow({
         hostId={host.id}
         timestamp={timestamp.getTime()}
       />
+      <TurnResultCapture data={data} theme={theme} layout={layout} agentId={agentId} />
     </ScrollView>
   );
 }

@@ -1,15 +1,16 @@
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { queueStatusPluginId } from "../shared/queue-status.js";
-import { turnUsageKind, type TurnUsageData } from "../shared/turn-usage.js";
+import { turnUsageKind, type TurnUsageData, type TurnUsageTotals } from "../shared/turn-usage.js";
 import { SessionUsageFile } from "./session-usage-file.js";
-import type { UsageRollout } from "./usage-rollout.js";
+import type { UsageEvent, UsageRollout } from "./usage-rollout.js";
 import type { TraeCallCounts, TurnCallCounts } from "./call-counts.js";
+import type { NativeTurn } from "./native-turn-tracker.js";
 import {
-  addCosts,
   emptyPriceCatalog,
   type ModelPriceCatalog,
   type ModelPricingSource,
 } from "./model-pricing.js";
+import { sumTurnUsage } from "./turn-cost.js";
 
 interface Baseline {
   knownTurns: Set<string>;
@@ -21,11 +22,15 @@ interface Turn extends Baseline {
   id: string;
   startedAt: number;
   endedAt?: number;
+  historyTimestamp?: string;
   deadline?: number;
   outcome?: TurnUsageData["outcome"];
   signature?: string;
   nativeTurns: Set<string>;
   calls?: Pick<TurnCallCounts, "modelCallCount" | "toolCallCount">;
+  waiters?: Set<() => void>;
+  settled?: boolean;
+  data?: TurnUsageData;
 }
 
 interface Session {
@@ -38,6 +43,7 @@ interface Session {
   pending?: Promise<void>;
   timer?: ReturnType<typeof setTimeout>;
   readError: boolean;
+  historySince?: number;
 }
 
 interface TurnUsageOptions {
@@ -59,6 +65,8 @@ export class TraeTurnUsage {
   private readonly timeoutMs: number;
   private readonly callCounts?: TurnUsageOptions["callCounts"];
   private readonly pricing?: ModelPricingSource;
+  private prices = emptyPriceCatalog;
+  private priceRefresh?: Promise<void>;
 
   constructor(
     private readonly emit: (event: ProviderEvent) => void,
@@ -99,7 +107,12 @@ export class TraeTurnUsage {
     };
   }
 
-  observe(event: ProviderEvent): void {
+  observe(event: ProviderEvent, native?: NativeTurn): void {
+    if (event.type === "session.ready") {
+      const session = this.sessions.get(event.sessionId);
+      if (session) session.historySince = undefined;
+      return;
+    }
     if (event.type === "session.closed") {
       this.release(event.sessionId);
       return;
@@ -126,20 +139,62 @@ export class TraeTurnUsage {
       if (session.turns.has(event.turnId)) return;
       session.turns.set(event.turnId, {
         id: event.turnId,
-        startedAt: this.now(),
-        ...(session.prepared ?? { knownTurns: new Set(), knownKeys: new Set(), failed: true }),
-        nativeTurns: new Set(),
+        startedAt: native?.startedAt ?? this.now(),
+        ...(session.prepared ?? {
+          knownTurns: new Set(),
+          knownKeys: new Set(),
+          failed: native === undefined,
+        }),
+        nativeTurns: new Set(native ? [native.id] : []),
       });
       session.prepared = undefined;
       return;
     }
     const turn = session.turns.get(event.turnId);
     if (!turn || turn.outcome) return;
-    turn.endedAt = this.now();
-    turn.deadline = turn.endedAt + this.timeoutMs;
+    if (native) {
+      turn.nativeTurns.add(native.id);
+      session.claimedTurns.add(native.id);
+    }
+    turn.endedAt = native?.endedAt ?? this.now();
+    if (
+      session.historySince !== undefined &&
+      native?.endedAt !== undefined &&
+      Number.isFinite(native.endedAt)
+    )
+      turn.historyTimestamp = new Date(native.endedAt).toISOString();
+    turn.deadline = (native?.endedAt ?? this.now()) + this.timeoutMs;
     turn.outcome = event.state;
     this.update(event.sessionId, turn, null, false);
     void this.refresh(event.sessionId, session);
+  }
+
+  preserveHistory(sessionId: string, since: number | undefined): void {
+    const session = this.sessions.get(sessionId);
+    if (session) session.historySince = since;
+  }
+
+  // Provider timeline rows inherit the host's current turn. Finish all usage
+  // snapshots before publishing that turn's terminal or selecting the next one.
+  async waitUntilSettled(sessionId: string, turnId: string): Promise<TurnUsageData | undefined> {
+    const session = this.sessions.get(sessionId);
+    const turn = session?.turns.get(turnId);
+    if (!session || !turn || turn.settled) return turn?.data;
+    let timer: ReturnType<typeof setTimeout>;
+    await new Promise<void>((resolve) => {
+      timer = setTimeout(
+        () => {
+          turn.settled = true;
+          if (turn.data?.state !== "ready")
+            this.update(sessionId, turn, null, true, session.nativeId);
+          for (const waiter of turn.waiters ?? []) waiter();
+          turn.waiters?.clear();
+        },
+        Math.max(this.retryMs, Math.min(this.timeoutMs, turn.deadline! - this.now())),
+      );
+      (turn.waiters ??= new Set()).add(resolve);
+    }).finally(() => clearTimeout(timer));
+    return turn.data;
   }
 
   release(sessionId: string): void {
@@ -147,6 +202,7 @@ export class TraeTurnUsage {
     if (!session) return;
     session.abort.abort();
     if (session.timer) clearTimeout(session.timer);
+    for (const turn of session.turns.values()) for (const resolve of turn.waiters ?? []) resolve();
     this.sessions.delete(sessionId);
   }
 
@@ -170,15 +226,30 @@ export class TraeTurnUsage {
   }
 
   private async readAndUpdate(sessionId: string, session: Session): Promise<void> {
-    // Only completed turns need prices; the initial pre-prompt baseline does not.
-    // Read the rollout AFTER fetching so records arriving during a slow download
-    // are included even if the turn's retry deadline has elapsed by then.
-    const prices = [...session.turns.values()].some((turn) => turn.outcome)
-      ? ((await this.pricing?.getCatalog()) ?? emptyPriceCatalog)
-      : emptyPriceCatalog;
+    // The terminal waits only for local usage. A slow price refresh can leave an
+    // estimate unavailable, and the usage popover can resolve that cost later.
+    if (
+      this.pricing &&
+      !this.priceRefresh &&
+      [...session.turns.values()].some((turn) => turn.outcome)
+    ) {
+      this.priceRefresh = this.pricing
+        .getCatalog()
+        .then(
+          (prices) => {
+            this.prices = prices;
+            return undefined;
+          },
+          () => undefined,
+        )
+        .finally(() => {
+          this.priceRefresh = undefined;
+        });
+    }
     if (session.abort.signal.aborted) return;
     const since = Math.min(
       this.now(),
+      session.historySince ?? this.now(),
       ...[...session.turns.values()].map((turn) => turn.startedAt),
     );
     try {
@@ -194,14 +265,26 @@ export class TraeTurnUsage {
     assignNativeTurns(session, calls);
     for (const turn of session.turns.values()) {
       if (!turn.outcome) continue;
+      const expired = this.now() >= turn.deadline!;
+      if (turn.settled) {
+        if (expired) {
+          session.turns.delete(turn.id);
+          this.callCounts?.forget?.(session.nativeId, turn.nativeTurns);
+        }
+        continue;
+      }
       const native = turn.nativeTurns.size === 1 ? calls?.get([...turn.nativeTurns][0]) : undefined;
       turn.calls = native?.complete ? native : undefined;
-      const expired = this.now() >= turn.deadline!;
       const totals =
         turn.failed || session.readError
           ? null
-          : totalsForTurn(turn, session.file.rollout, session.turns, prices);
+          : totalsForTurn(turn, session.file.rollout, session.turns, this.prices);
       this.update(sessionId, turn, totals, expired, session.nativeId);
+      if (expired || (turn.waiters?.size && totals && native?.complete)) {
+        turn.settled = true;
+        for (const resolve of turn.waiters ?? []) resolve();
+        turn.waiters?.clear();
+      }
       if (expired) {
         session.turns.delete(turn.id);
         this.callCounts?.forget?.(session.nativeId, turn.nativeTurns);
@@ -209,6 +292,7 @@ export class TraeTurnUsage {
     }
     const retainSince = Math.min(
       this.now(),
+      session.historySince ?? this.now(),
       ...[...session.turns.values()].map((turn) => turn.startedAt),
     );
     session.file.rollout.prune(retainSince);
@@ -217,15 +301,7 @@ export class TraeTurnUsage {
   private update(
     sessionId: string,
     turn: Turn,
-    totals: Pick<
-      TurnUsageData,
-      | "inputTokens"
-      | "cost"
-      | "outputTokens"
-      | "cachedInputTokens"
-      | "cacheCreationInputTokens"
-      | "reasoningOutputTokens"
-    > | null,
+    totals: TurnUsageTotals | null,
     expired: boolean,
     nativeId?: string,
   ): void {
@@ -233,7 +309,7 @@ export class TraeTurnUsage {
       state: totals ? "ready" : expired ? "unavailable" : "pending",
       outcome: turn.outcome!,
       cost: totals?.cost ?? null,
-      ...(totals && nativeId && turn.nativeTurns.size
+      ...(nativeId && turn.nativeTurns.size
         ? {
             source: { sessionId: nativeId, turnIds: [...turn.nativeTurns] },
           }
@@ -247,15 +323,22 @@ export class TraeTurnUsage {
       toolCallCount: turn.calls?.toolCallCount ?? null,
     };
     const signature = JSON.stringify(data);
+    turn.data = data;
     if (turn.signature === signature) return;
     turn.signature = signature;
-    this.publish(sessionId, turn.id, data);
+    this.publish(sessionId, turn.id, data, turn.historyTimestamp);
   }
 
-  private publish(sessionId: string, turnId: string, data: TurnUsageData): void {
+  private publish(
+    sessionId: string,
+    turnId: string,
+    data: TurnUsageData,
+    timestamp?: string,
+  ): void {
     this.emit({
       type: "timeline.item",
       sessionId,
+      ...(timestamp === undefined ? {} : { timestamp }),
       item: {
         type: "plugin",
         id: `${turnUsageKind}:${turnId}`,
@@ -296,13 +379,7 @@ function totalsForTurn(
 ) {
   const withinTurn = (timestamp: number) =>
     timestamp >= turn.startedAt && timestamp <= turn.endedAt!;
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cachedInputTokens: number | null = 0;
-  let cacheCreationInputTokens: number | null = 0;
-  let reasoningOutputTokens: number | null = 0;
-  let count = 0;
-  let cost: number | null = 0;
+  const events: UsageEvent[] = [];
   for (const event of rollout.events.values()) {
     if (turn.knownKeys.has(event.key)) continue;
     if (event.turnId) {
@@ -320,31 +397,7 @@ function totalsForTurn(
       )
         return null;
     }
-    count++;
-    cost = addCosts(cost, prices.cost(event));
-    inputTokens += event.inputTokens;
-    outputTokens += event.outputTokens;
-    cachedInputTokens =
-      cachedInputTokens !== null && event.cachedTokens !== null
-        ? cachedInputTokens + event.cachedTokens
-        : null;
-    cacheCreationInputTokens =
-      cacheCreationInputTokens !== null && event.cacheCreationTokens !== null
-        ? cacheCreationInputTokens + event.cacheCreationTokens
-        : null;
-    reasoningOutputTokens =
-      reasoningOutputTokens !== null && event.reasoningTokens !== null
-        ? reasoningOutputTokens + event.reasoningTokens
-        : null;
+    events.push(event);
   }
-  return count
-    ? {
-        inputTokens,
-        cost,
-        outputTokens,
-        cachedInputTokens,
-        cacheCreationInputTokens,
-        reasoningOutputTokens,
-      }
-    : null;
+  return events.length ? sumTurnUsage(events, prices) : null;
 }

@@ -28,7 +28,7 @@ describe("local import connection", () => {
     expect(localImportEndpoint(listen)).toBe(endpoint);
   });
 
-  it.each(["ssh://other-host", "remote.example:6767", "ws://192.0.2.1:6767/ws"])(
+  it.each(["ssh://other-host", "remote.example:6767", "ws://192.168.1.2:6767/ws"])(
     "never sends the local credential to %s",
     (listen) => {
       expect(() => localImportEndpoint(listen)).toThrow();
